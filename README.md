@@ -16,10 +16,13 @@ Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768), camera in CAM0.
 | 6.2.2 | r36.5.0 | 5.15.185 | yes | yes |
 | 7.2 | r39.2.1 | 6.8.12 | yes | no |
 
-| Mode | Size | Frame rate |
-|---|---|---|
-| 0 | 4032x3040 | 10 fps |
-| 1 | 2016x1520, 2x2 binned | 30 fps |
+| Mode | Size | Default frame rate | Highest frame rate |
+|---|---|---|---|
+| 0 | 4032x3040 | 10 fps | 13.4 fps |
+| 1 | 2016x1520, 2x2 binned | 30 fps | 50 fps |
+
+The highest frame rates and exposures above 0.5 s were tested on
+JetPack 7 only.
 
 Other Jetson boards are not supported yet.
 
@@ -73,14 +76,28 @@ tools/raw2png.py frames.raw 2016 1520 frame.png
 
 | Control | Unit | Range |
 |---|---|---|
-| `exposure` | microseconds | up to 500000 |
+| `exposure` | microseconds | up to 2000000 |
 | `gain` | 1/16 | 16 to 356 (1x to 22x analogue) |
-| `frame_rate` | 1/1000000 fps | 1 to 10 fps in mode 0, 2 to 30 fps in mode 1 |
+| `frame_rate` | 1/1000000 fps | 0.5 to 13.4 fps in mode 0, 0.5 to 50 fps in mode 1 |
 
 A stream starts at the default frame rate of its mode. A frame rate set
 before the stream starts is applied only with `override_enable=1`. The
-exposure is limited to the frame period and follows it when the frame
-rate changes.
+range of `frame_rate` follows the mode, so the format is set first:
+
+```
+v4l2-ctl -d /dev/video0 \
+    --set-fmt-video=width=2016,height=1520,pixelformat=RG10
+v4l2-ctl -d /dev/video0 --set-ctrl=override_enable=1,frame_rate=50000000
+v4l2-ctl -d /dev/video0 --stream-mmap --stream-count=100
+```
+
+The exposure is limited to the frame period and follows it when the frame
+rate changes. An exposure of 2 s needs the lowest frame rate:
+
+```
+v4l2-ctl -d /dev/video0 \
+    --set-ctrl=override_enable=1,frame_rate=500000,exposure=2000000
+```
 
 Argus leaves `bypass_mode` and `override_enable` set. With `bypass_mode`
 set a raw capture receives no frames. Clear both after an Argus session:
@@ -88,6 +105,30 @@ set a raw capture receives no frames. Clear both after an Argus session:
 ```
 v4l2-ctl -d /dev/video0 --set-ctrl=bypass_mode=0,override_enable=0
 ```
+
+## Temperature
+
+The sensor reports its temperature through a hwmon device named `imx500`.
+The value is in millidegrees Celsius. The sensor measures only while it
+streams, and a read without a stream fails with `ENODATA`.
+
+```
+cat "$(dirname "$(grep -l imx500 /sys/class/hwmon/hwmon*/name)")/temp1_input"
+```
+
+## Focus
+
+The lens has a manual focus ring. `tools/focusview.py` runs on the board
+and serves a web page with the live image, a 1:1 crop and a focus number
+for the crop. A click on the image moves the crop. The lens is in focus
+at the highest number.
+
+```
+python3 tools/focusview.py
+```
+
+The page is at `http://<board address>:8082/` and is open to every host
+that reaches the board. The tool needs python3 with numpy and PIL.
 
 ## Argus
 
@@ -127,9 +168,11 @@ after editing the overlay.
 sudo tests/capture-check.sh
 ```
 
-The script checks the frame rate of both modes. It then compares a frame
-of the sensor's solid-colour test pattern with the programmed values,
-pixel for pixel, and fails on any VI error in the kernel log.
+The script measures the frame rate of both modes at the default, the
+highest and the lowest setting and checks that no frame is missing. At the
+highest frame rate it compares a frame of the sensor's solid-colour test
+pattern with the programmed values, pixel for pixel. It reads the sensor
+temperature and fails on any VI error in the kernel log.
 
 ## Notes
 
@@ -142,6 +185,11 @@ Both modes are cropped from the sensor's native 4056 and 2028 pixel
 widths to a multiple of 32. At the native widths the Tegra VI drops the
 end of some lines.
 
+The default frame rates are the highest of the Raspberry Pi driver. That
+driver keeps at least 1117 lines of vertical blanking. In image-only mode
+the sensor works with less, and the highest frame rates of this driver
+leave about 60 lines. They were tested on one camera.
+
 ## Limitations
 
 - Image capture only. Loading firmware and a network into the sensor and
@@ -150,6 +198,8 @@ end of some lines.
   ISP tuning by sensor mode. The IMX477 tuning file from NVIDIA covers
   3840x2160 and 1920x1080 only, and Argus does not start with the two
   modes of this driver.
+- Raw capture has manual exposure and gain. The sensor's own automatic
+  exposure and white balance need its firmware.
 - One camera, in CAM0.
 
 ## Origin and license
@@ -168,6 +218,10 @@ following work:
 - The RP2040 command format comes from
   [`drivers/spi/spi-rp2040-gpio-bridge.c`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/spi/spi-rp2040-gpio-bridge.c)
   in the same tree, Copyright (C) 2023, 2024 Raspberry Pi Ltd, GPL-2.0+.
+- The address and range of the temperature register are documented in
+  [`libcamera_image_sensor_register.h`](https://github.com/SonySemiconductorSolutions/senscord-rpicam-imx500/blob/main/public/component/libcamera_image/src/libcamera_image_sensor_register.h)
+  of Sony's senscord-rpicam-imx500, Copyright 2023 Sony Semiconductor
+  Solutions Corporation, Apache-2.0. No code is taken from it.
 - The tegracam glue follows NVIDIA's `imx219.c` sensor driver, and the
   device-tree overlay follows NVIDIA's
   `tegra234-p3767-camera-p3768-imx219-A` overlay. Both are from Jetson
