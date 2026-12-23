@@ -43,6 +43,7 @@
 #define IMX500_REG_TEMPERATURE		0x013a
 #define IMX500_REG_EXPOSURE		0x0202
 #define IMX500_REG_ANALOG_GAIN		0x0204
+#define IMX500_REG_DIGITAL_GAIN		0x020e
 #define IMX500_REG_FRAME_LENGTH		0x0340
 #define IMX500_REG_LONG_EXP_CIT_SHIFT	0x3100
 #define IMX500_REG_LONG_EXP_SHIFT	0x3210
@@ -66,6 +67,8 @@
  */
 #define IMX500_VBLANK_MIN		60
 #define IMX500_ANA_GAIN_MAX		978
+#define IMX500_DGTL_GAIN_UNITY		0x0100
+#define IMX500_DGTL_GAIN_MAX		0x0fff
 
 static const struct imx500_timing {
 	u32 line_length;
@@ -269,7 +272,9 @@ static int imx500_set_gain(struct tegracam_device *tc_dev, s64 val)
 	const struct sensor_mode_properties *mode =
 		&s_data->sensor_props.sensor_modes[s_data->mode_prop_idx];
 	s64 factor = mode->control_properties.gain_factor;
+	s64 dgain = IMX500_DGTL_GAIN_UNITY;
 	s64 reg;
+	int err;
 
 	if (!factor) {
 		dev_err(tc_dev->dev, "gain_factor is zero\n");
@@ -280,14 +285,25 @@ static int imx500_set_gain(struct tegracam_device *tc_dev, s64 val)
 
 	/* analogue gain = 1024 / (1024 - reg) */
 	reg = 1024 - div64_s64(1024 * factor, val);
-	if (reg < 0)
+	if (reg < 0) {
 		reg = 0;
-	else if (reg > IMX500_ANA_GAIN_MAX)
+	} else if (reg > IMX500_ANA_GAIN_MAX) {
+		/* Digital gain supplies the part above the analogue range. */
 		reg = IMX500_ANA_GAIN_MAX;
+		dgain = div64_s64(val * (1024 - reg) * IMX500_DGTL_GAIN_UNITY,
+				  1024 * factor);
+		dgain = clamp_t(s64, dgain, IMX500_DGTL_GAIN_UNITY,
+				IMX500_DGTL_GAIN_MAX);
+	}
 
-	dev_dbg(tc_dev->dev, "gain %lld/%lld, reg %lld\n", val, factor, reg);
+	dev_dbg(tc_dev->dev, "gain %lld/%lld, reg %lld, digital %lld\n", val,
+		factor, reg, dgain);
 
-	return imx500_write_reg16(s_data, IMX500_REG_ANALOG_GAIN, reg);
+	err = imx500_write_reg16(s_data, IMX500_REG_ANALOG_GAIN, reg);
+	if (err)
+		return err;
+
+	return imx500_write_reg16(s_data, IMX500_REG_DIGITAL_GAIN, dgain);
 }
 
 static int imx500_set_exposure(struct tegracam_device *tc_dev, s64 val)

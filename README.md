@@ -77,7 +77,7 @@ tools/raw2png.py frames.raw 2016 1520 frame.png
 | Control | Unit | Range |
 |---|---|---|
 | `exposure` | microseconds | up to 2000000 |
-| `gain` | 1/16 | 16 to 356 (1x to 22x analogue) |
+| `gain` | 1/16 | 16 to 5696. Analogue up to 356 (22x), digital above |
 | `frame_rate` | 1/1000000 fps | 0.5 to 13.4 fps in mode 0, 0.5 to 50 fps in mode 1 |
 
 A stream starts at the default frame rate of its mode. A frame rate set

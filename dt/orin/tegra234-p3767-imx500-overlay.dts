@@ -168,7 +168,7 @@
 								framerate_factor = "1000000";
 								exposure_factor = "1000000";
 								min_gain_val = "16";
-								max_gain_val = "356";
+								max_gain_val = "5696";
 								step_gain_val = "1";
 								default_gain = "16";
 								min_hdr_ratio = "1";
@@ -209,7 +209,7 @@
 								framerate_factor = "1000000";
 								exposure_factor = "1000000";
 								min_gain_val = "16";
-								max_gain_val = "356";
+								max_gain_val = "5696";
 								step_gain_val = "1";
 								default_gain = "16";
 								min_hdr_ratio = "1";
