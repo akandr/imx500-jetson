@@ -604,11 +604,20 @@ static const struct v4l2_subdev_internal_ops imx500_subdev_internal_ops = {
 	.open = imx500_open,
 };
 
+static void imx500_ctrl_to_default(struct tegracam_device *tc_dev, u32 cid)
+{
+	struct v4l2_ctrl *ctrl;
+
+	ctrl = v4l2_ctrl_find(&tc_dev->s_data->tegracam_ctrl_hdl->ctrl_handler,
+			      cid);
+	if (ctrl)
+		v4l2_ctrl_s_ctrl_int64(ctrl, ctrl->default_value);
+}
+
 static int imx500_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct tegracam_device *tc_dev;
-	struct v4l2_ctrl *ctrl;
 	struct imx500 *priv;
 	int err;
 
@@ -663,11 +672,9 @@ static int imx500_probe(struct i2c_client *client)
 	if (err)
 		goto err_unregister;
 
-	/* The control would start at its minimum. */
-	ctrl = v4l2_ctrl_find(&tc_dev->s_data->tegracam_ctrl_hdl->ctrl_handler,
-			      TEGRA_CAMERA_CID_EXPOSURE);
-	if (ctrl)
-		v4l2_ctrl_s_ctrl_int64(ctrl, ctrl->default_value);
+	/* Both controls would start at their minimum. */
+	imx500_ctrl_to_default(tc_dev, TEGRA_CAMERA_CID_EXPOSURE);
+	imx500_ctrl_to_default(tc_dev, TEGRA_CAMERA_CID_FRAME_RATE);
 
 	return 0;
 
