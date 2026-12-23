@@ -32,6 +32,7 @@
 /* sensor registers */
 #define IMX500_REG_CHIP_ID		0x0016
 #define IMX500_CHIP_ID			0x0500
+#define IMX500_REG_ORIENTATION		0x0101
 #define IMX500_REG_GROUP_HOLD		0x0104
 #define IMX500_REG_TEMP_CTRL		0x0138
 #define IMX500_REG_EXPOSURE		0x0202
@@ -73,6 +74,14 @@ static const struct imx500_timing {
 #define RP2040_GPIO_USED		\
 	(RP2040_GPIO_LED | RP2040_GPIO_RESET | RP2040_GPIO_CLK_EN)
 #define RP2040_STARTUP_MS		300
+
+/* Indexed by the orientation register: bit 0 mirrors, bit 1 flips. */
+static const u32 imx500_pixel_formats[] = {
+	V4L2_PIX_FMT_SRGGB10,
+	V4L2_PIX_FMT_SGRBG10,
+	V4L2_PIX_FMT_SGBRG10,
+	V4L2_PIX_FMT_SBGGR10,
+};
 
 static const struct of_device_id imx500_of_match[] = {
 	{ .compatible = "sony,imx500", },
@@ -397,9 +406,46 @@ static int imx500_power_put(struct tegracam_device *tc_dev)
 static struct camera_common_pdata *
 imx500_parse_dt(struct tegracam_device *tc_dev)
 {
-	/* The framework requires pdata. Nothing in it is used. */
-	return devm_kzalloc(tc_dev->dev, sizeof(struct camera_common_pdata),
-			    GFP_KERNEL);
+	struct device_node *np = tc_dev->dev->of_node;
+	struct camera_common_pdata *pdata;
+
+	pdata = devm_kzalloc(tc_dev->dev, sizeof(*pdata), GFP_KERNEL);
+	if (!pdata)
+		return NULL;
+
+	pdata->h_mirror = of_property_read_bool(np, "horizontal-mirror");
+	pdata->v_flip = of_property_read_bool(np, "vertical-flip");
+
+	return pdata;
+}
+
+static u8 imx500_orientation(struct camera_common_data *s_data)
+{
+	return s_data->pdata->h_mirror | s_data->pdata->v_flip << 1;
+}
+
+/*
+ * A mirror or flip reverses the readout and with it the Bayer order. The
+ * format comes from pixel_phase in the device tree, so the two must agree.
+ */
+static int imx500_check_pixel_phase(struct camera_common_data *s_data)
+{
+	u32 fmt = imx500_pixel_formats[imx500_orientation(s_data)];
+	unsigned int i;
+
+	for (i = 0; i < s_data->sensor_props.num_modes; i++) {
+		const struct sensor_image_properties *image =
+			&s_data->sensor_props.sensor_modes[i].image_properties;
+
+		if (image->pixel_format != fmt) {
+			dev_err(s_data->dev,
+				"mode%u: pixel_phase must give %p4cc for this orientation\n",
+				i, &fmt);
+			return -EINVAL;
+		}
+	}
+
+	return 0;
 }
 
 /*
@@ -447,6 +493,9 @@ static int imx500_set_mode(struct tegracam_device *tc_dev)
 		err = imx500_write_table(priv, imx500_common);
 	if (!err)
 		err = imx500_write_table(priv, imx500_mode_table[s_data->mode]);
+	if (!err)
+		err = imx500_write_reg(s_data, IMX500_REG_ORIENTATION,
+				       imx500_orientation(s_data));
 	if (err)
 		return err;
 
@@ -571,7 +620,9 @@ static int imx500_probe(struct i2c_client *client)
 	priv->s_data = tc_dev->s_data;
 	tegracam_set_privdata(tc_dev, priv);
 
-	err = imx500_board_setup(priv);
+	err = imx500_check_pixel_phase(priv->s_data);
+	if (!err)
+		err = imx500_board_setup(priv);
 	if (err)
 		goto err_unregister;
 
