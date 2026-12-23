@@ -13,12 +13,16 @@
  *   drivers/spi/spi-rp2040-gpio-bridge.c
  *   Copyright (C) 2023, 2024, Raspberry Pi Ltd
  *
+ * The address and range of the temperature register are documented in
+ * Sony's senscord-rpicam-imx500, libcamera_image_sensor_register.h.
+ *
  * The tegracam glue follows NVIDIA's imx219.c:
  *   Copyright (c) 2015-2020, NVIDIA CORPORATION.  All rights reserved.
  */
 
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/hwmon.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -36,6 +40,7 @@
 #define IMX500_REG_ORIENTATION		0x0101
 #define IMX500_REG_GROUP_HOLD		0x0104
 #define IMX500_REG_TEMP_CTRL		0x0138
+#define IMX500_REG_TEMPERATURE		0x013a
 #define IMX500_REG_EXPOSURE		0x0202
 #define IMX500_REG_ANALOG_GAIN		0x0204
 #define IMX500_REG_FRAME_LENGTH		0x0340
@@ -113,6 +118,7 @@ struct imx500 {
 	u32				frame_length;
 	unsigned int			long_exp_shift;
 	s64				exposure;
+	bool				streaming;
 	struct camera_common_data	*s_data;
 	struct tegracam_device		*tc_dev;
 };
@@ -415,6 +421,7 @@ static int imx500_power_off(struct camera_common_data *s_data)
 
 	imx500_bridge_gpio(priv, 0, RP2040_GPIO_RESET);
 	imx500_bridge_gpio(priv, 0, RP2040_GPIO_CLK_EN);
+	priv->streaming = false;
 	priv->frame_length = 0;
 	priv->long_exp_shift = 0;
 	priv->exposure = 0;
@@ -538,13 +545,20 @@ static int imx500_set_mode(struct tegracam_device *tc_dev)
 static int imx500_start_streaming(struct tegracam_device *tc_dev)
 {
 	struct imx500 *priv = tegracam_get_privdata(tc_dev);
+	int err;
 
-	return imx500_write_table(priv, imx500_start_stream);
+	err = imx500_write_table(priv, imx500_start_stream);
+	if (!err)
+		priv->streaming = true;
+
+	return err;
 }
 
 static int imx500_stop_streaming(struct tegracam_device *tc_dev)
 {
 	struct imx500 *priv = tegracam_get_privdata(tc_dev);
+
+	priv->streaming = false;
 
 	return imx500_write_table(priv, imx500_stop_stream);
 }
@@ -595,6 +609,45 @@ static int imx500_board_setup(struct imx500 *priv)
 	return err;
 }
 
+static umode_t imx500_hwmon_is_visible(const void *data,
+				       enum hwmon_sensor_types type, u32 attr,
+				       int channel)
+{
+	return 0444;
+}
+
+/* The sensor measures its temperature only while it streams. */
+static int imx500_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			     u32 attr, int channel, long *val)
+{
+	struct imx500 *priv = dev_get_drvdata(dev);
+	u8 reg;
+
+	if (!priv->streaming ||
+	    imx500_read_reg(priv->s_data, IMX500_REG_TEMPERATURE, &reg))
+		return -ENODATA;
+
+	/* degrees Celsius, valid from -20 to 80 */
+	*val = clamp_t(s8, reg, -20, 80) * 1000;
+
+	return 0;
+}
+
+static const struct hwmon_ops imx500_hwmon_ops = {
+	.is_visible = imx500_hwmon_is_visible,
+	.read = imx500_hwmon_read,
+};
+
+static const struct hwmon_channel_info *imx500_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
+	NULL
+};
+
+static const struct hwmon_chip_info imx500_hwmon_chip_info = {
+	.ops = &imx500_hwmon_ops,
+	.info = imx500_hwmon_info,
+};
+
 static int imx500_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
 	return 0;
@@ -618,6 +671,7 @@ static int imx500_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct tegracam_device *tc_dev;
+	struct device *hwmon;
 	struct imx500 *priv;
 	int err;
 
@@ -675,6 +729,13 @@ static int imx500_probe(struct i2c_client *client)
 	/* Both controls would start at their minimum. */
 	imx500_ctrl_to_default(tc_dev, TEGRA_CAMERA_CID_EXPOSURE);
 	imx500_ctrl_to_default(tc_dev, TEGRA_CAMERA_CID_FRAME_RATE);
+
+	hwmon = devm_hwmon_device_register_with_info(dev, "imx500", priv,
+						     &imx500_hwmon_chip_info,
+						     NULL);
+	if (IS_ERR(hwmon))
+		dev_warn(dev, "no temperature reading (%ld)\n",
+			 PTR_ERR(hwmon));
 
 	return 0;
 
