@@ -82,6 +82,9 @@ PY
 	fi
 }
 
+# Argus leaves both set. They stop the VI and pin the frame rate.
+v4l2-ctl -d "$DEV" --set-ctrl=bypass_mode=0,override_enable=0
+
 before=$(vi_errors)
 check_mode 4032 3040 10
 check_mode 2016 1520 30
