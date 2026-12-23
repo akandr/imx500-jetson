@@ -9,7 +9,7 @@
  *   drivers/media/i2c/imx500.c
  *   Copyright (C) 2024, Raspberry Pi Ltd
  *
- * The RP2040 command format is taken from:
+ * The RP2040 command format and block cache protocol are taken from:
  *   drivers/spi/spi-rp2040-gpio-bridge.c
  *   Copyright (C) 2023, 2024, Raspberry Pi Ltd
  *
@@ -20,12 +20,15 @@
  *   Copyright (c) 2015-2020, NVIDIA CORPORATION.  All rights reserved.
  */
 
+#include <crypto/hash.h>
+#include <crypto/md5.h>
 #include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hwmon.h>
 #include <linux/i2c.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -161,10 +164,20 @@ static const struct imx500_timing {
 /* RP2040 on the camera module */
 #define RP2040_I2C_ADDR			0x40
 #define RP2040_INFO_SIZE		32
+#define RP2040_INFO_MD5			4
 #define RP2040_STATUS_BUSY		BIT(0)
+#define RP2040_BUSY_TIMEOUT_MS		5000
 #define RP2040_FIXED_SIZE_CMD		0x81
+#define RP2040_CMD_SAVE_CACHE		0x07
+#define RP2040_CMD_SEND_BUFFER		0x08
 #define RP2040_CMD_GPIO_ST_CL		0x0b
 #define RP2040_CMD_GPIO_OE		0x0c
+#define RP2040_CMD_READ_CSUM		0x11
+#define RP2040_CMD_SEND_MANIFEST	0x13
+#define RP2040_BUFFER_LOW		0x80
+#define RP2040_BUFFER_HIGH		0x82
+/* The RP2040 keeps 9 bytes of a flash block of 8 KiB for itself. */
+#define RP2040_BLOCK_SIZE		(SZ_8K - 9)
 #define RP2040_DIRECT_CMD		0x00
 #define RP2040_DIRECT_CS		0x07
 #define RP2040_DIRECT_CS_ACTIVE		0x10
@@ -230,6 +243,8 @@ struct imx500 {
 	/* held for a load and for a stream start, in_use bars a load */
 	struct mutex			lock;
 	struct work_struct		load_work;
+	/* NULL without MD5 in the kernel, data then goes around the cache */
+	struct crypto_shash		*md5;
 	bool				removing;
 	bool				powered;
 	bool				in_use;
@@ -264,18 +279,20 @@ static const struct regmap_config sensor_regmap_config = {
  */
 static int imx500_bridge_info(struct imx500 *priv, u8 *info)
 {
-	int ret, tries = 100;
+	unsigned long timeout = jiffies +
+				msecs_to_jiffies(RP2040_BUSY_TIMEOUT_MS);
+	int ret;
 
-	do {
+	for (;;) {
 		ret = i2c_master_recv(priv->bridge, info, RP2040_INFO_SIZE);
 		if (ret != RP2040_INFO_SIZE)
 			return ret < 0 ? ret : -EIO;
 		if (!(info[0] & RP2040_STATUS_BUSY))
 			return 0;
+		if (time_after(jiffies, timeout))
+			return -ETIMEDOUT;
 		usleep_range(1000, 2000);
-	} while (--tries);
-
-	return -ETIMEDOUT;
+	}
 }
 
 static int imx500_bridge_send(struct imx500 *priv, const u8 *buf, size_t len)
@@ -321,11 +338,189 @@ static int imx500_bridge_gpio(struct imx500 *priv, u32 set, u32 clear)
 	return err;
 }
 
+static int imx500_bridge_digest_cmd(struct imx500 *priv, u8 cmd,
+				    const u8 *digest)
+{
+	u8 buf[2 + MD5_DIGEST_SIZE] = { RP2040_FIXED_SIZE_CMD, cmd };
+
+	memcpy(buf + 2, digest, MD5_DIGEST_SIZE);
+
+	return imx500_bridge_send(priv, buf, sizeof(buf));
+}
+
+/* The RP2040 names a block by its MD5 with 0xff up to the block size. */
+static int imx500_bridge_block_hash(struct imx500 *priv, const u8 *data,
+				    size_t len, u8 *digest)
+{
+	static const u8 pad[64] = { [0 ... 63] = 0xff };
+	size_t rest = RP2040_BLOCK_SIZE - len;
+	SHASH_DESC_ON_STACK(desc, priv->md5);
+	int err;
+
+	desc->tfm = priv->md5;
+	err = crypto_shash_init(desc);
+	if (!err)
+		err = crypto_shash_update(desc, data, len);
+	while (rest && !err) {
+		size_t n = min(rest, sizeof(pad));
+
+		err = crypto_shash_update(desc, pad, n);
+		rest -= n;
+	}
+	if (!err)
+		err = crypto_shash_final(desc, digest);
+
+	return err;
+}
+
 /*
- * The RP2040 clocks the bytes out on the SPI input of the sensor. Each
- * command carries up to 4096 bytes over I2C, so the rate is that of the I2C
- * bus, 39 kB/s at 400 kHz.
+ * Fill the RP2040's buffer with a block. The RP2040 takes it from its flash
+ * when it holds a block with this MD5. Any other block goes over I2C, at
+ * 31 kB/s on a 400 kHz bus, and the RP2040 saves it to the flash.
  */
+static int imx500_bridge_load_block(struct imx500 *priv, u8 *buf,
+				    const u8 *data, size_t len, u8 *digest)
+{
+	size_t n = min_t(size_t, len, RP2040_EMIT_MAX);
+	u8 info[RP2040_INFO_SIZE];
+	int err;
+
+	err = imx500_bridge_block_hash(priv, data, len, digest);
+	if (!err)
+		err = imx500_bridge_digest_cmd(priv, RP2040_CMD_READ_CSUM,
+					       digest);
+	if (!err)
+		err = imx500_bridge_info(priv, info);
+	if (err || !memcmp(info + RP2040_INFO_MD5, digest, MD5_DIGEST_SIZE))
+		return err;
+
+	buf[0] = RP2040_BUFFER_LOW;
+	memcpy(buf + 1, data, n);
+	err = imx500_bridge_send(priv, buf, n + 1);
+	if (!err && len > n) {
+		buf[0] = RP2040_BUFFER_HIGH;
+		memcpy(buf + 1, data + n, len - n);
+		err = imx500_bridge_send(priv, buf, len - n + 1);
+	}
+	if (!err)
+		err = imx500_bridge_info(priv, info);
+	if (err)
+		return err;
+	if (memcmp(info + RP2040_INFO_MD5, digest, MD5_DIGEST_SIZE))
+		return -EREMOTEIO;
+
+	return imx500_bridge_cmd(priv, RP2040_CMD_SAVE_CACHE, 0, 0);
+}
+
+/*
+ * A manifest lists the MD5 sums of the blocks of one transfer, and the
+ * RP2040 sends them from its flash, 1 MiB in 0.6 s. It checks the list
+ * first. With a block missing it sends nothing and sets a status bit.
+ * Returns 1 in that case.
+ */
+static int imx500_bridge_send_manifest(struct imx500 *priv, u8 *buf,
+				       const u8 *data, size_t len)
+{
+	size_t size = (DIV_ROUND_UP(len, RP2040_BLOCK_SIZE) + 1) *
+		      MD5_DIGEST_SIZE;
+	u8 digest[MD5_DIGEST_SIZE];
+	u8 info[RP2040_INFO_SIZE];
+	u8 *manifest, *pos;
+	int err = 0;
+
+	if (size > RP2040_BLOCK_SIZE)
+		return 1;
+
+	manifest = kzalloc(size, GFP_KERNEL);
+	if (!manifest)
+		return -ENOMEM;
+
+	memcpy(manifest, "DATA_MANFST", 12);
+	manifest[12] = len;
+	manifest[13] = len >> 8;
+	manifest[14] = len >> 16;
+	manifest[15] = len >> 24;
+	for (pos = manifest + MD5_DIGEST_SIZE; len && !err;
+	     pos += MD5_DIGEST_SIZE) {
+		size_t n = min_t(size_t, len, RP2040_BLOCK_SIZE);
+
+		err = imx500_bridge_block_hash(priv, data, n, pos);
+		data += n;
+		len -= n;
+	}
+	if (!err)
+		err = imx500_bridge_load_block(priv, buf, manifest, size,
+					       digest);
+	if (!err)
+		err = imx500_bridge_digest_cmd(priv, RP2040_CMD_SEND_MANIFEST,
+					       digest);
+	if (!err)
+		err = imx500_bridge_info(priv, info);
+	kfree(manifest);
+	if (err)
+		return err;
+
+	return info[0] ? 1 : 0;
+}
+
+static int imx500_bridge_emit_cached(struct imx500 *priv, u8 *buf,
+				     const u8 *data, size_t len)
+{
+	u8 digest[MD5_DIGEST_SIZE];
+	u8 info[RP2040_INFO_SIZE];
+	int err = 1;
+
+	if (len > 2 * RP2040_BLOCK_SIZE)
+		err = imx500_bridge_send_manifest(priv, buf, data, len);
+	if (err <= 0)
+		return err;
+
+	err = 0;
+	while (len && !err) {
+		size_t n = min_t(size_t, len, RP2040_BLOCK_SIZE);
+
+		if (priv->removing || fatal_signal_pending(current))
+			return -EINTR;
+
+		err = imx500_bridge_load_block(priv, buf, data, n, digest);
+		if (!err)
+			err = imx500_bridge_cmd(priv, RP2040_CMD_SEND_BUFFER,
+						0, n);
+		/* The chip select stays active until the block is out. */
+		if (!err)
+			err = imx500_bridge_info(priv, info);
+		data += n;
+		len -= n;
+	}
+
+	return err;
+}
+
+/* Each command carries up to 4096 bytes, 39 kB/s on a 400 kHz bus. */
+static int imx500_bridge_emit(struct imx500 *priv, u8 *buf, const u8 *data,
+			      size_t len)
+{
+	int err = 0;
+
+	buf[0] = RP2040_DIRECT_CMD;
+	buf[1] = RP2040_DIRECT_EMIT;
+
+	while (len && !err) {
+		size_t n = min_t(size_t, len, RP2040_EMIT_MAX);
+
+		if (priv->removing || fatal_signal_pending(current))
+			return -EINTR;
+
+		memcpy(buf + 2, data, n);
+		err = imx500_bridge_send(priv, buf, n + 2);
+		data += n;
+		len -= n;
+	}
+
+	return err;
+}
+
+/* The RP2040 clocks the bytes out on the SPI input of the sensor. */
 static int imx500_bridge_spi_write(struct imx500 *priv, const u8 *data,
 				   size_t len)
 {
@@ -338,23 +533,11 @@ static int imx500_bridge_spi_write(struct imx500 *priv, const u8 *data,
 	if (!buf)
 		return -ENOMEM;
 
-	buf[0] = RP2040_DIRECT_CMD;
-	buf[1] = RP2040_DIRECT_EMIT;
-
 	err = imx500_bridge_send(priv, cs, sizeof(cs));
-	while (len && !err) {
-		size_t n = min_t(size_t, len, RP2040_EMIT_MAX);
-
-		if (priv->removing || fatal_signal_pending(current)) {
-			err = -EINTR;
-			break;
-		}
-
-		memcpy(buf + 2, data, n);
-		err = imx500_bridge_send(priv, buf, n + 2);
-		data += n;
-		len -= n;
-	}
+	if (!err && priv->md5)
+		err = imx500_bridge_emit_cached(priv, buf, data, len);
+	else if (!err)
+		err = imx500_bridge_emit(priv, buf, data, len);
 
 	cs[2] = 0;
 	err2 = imx500_bridge_send(priv, cs, sizeof(cs));
@@ -666,8 +849,8 @@ static int imx500_power_off(struct camera_common_data *s_data)
 
 	mutex_lock(&priv->lock);
 	/*
-	 * Reset clears the firmware, and a load takes from 11 s to minutes.
-	 * A sensor with firmware stays in standby between streams.
+	 * Reset clears the firmware. A sensor with firmware stays in standby
+	 * between streams.
 	 */
 	if (!priv->fw_loaded)
 		imx500_sensor_off(priv);
@@ -1098,8 +1281,8 @@ static int imx500_load_network(struct imx500 *priv, const char *name)
 		goto out;
 	}
 
-	dev_info(dev, "network loaded in %lld s\n",
-		 ktime_ms_delta(ktime_get(), start) / 1000);
+	dev_info(dev, "network loaded in %lld ms\n",
+		 ktime_ms_delta(ktime_get(), start));
 	priv->nw_lines[0] = lines[0];
 	priv->nw_lines[1] = lines[1];
 	priv->nw_crc = crc;
@@ -1598,8 +1781,15 @@ static int imx500_probe(struct i2c_client *client)
 		dev_warn(dev, "no temperature reading (%ld)\n",
 			 PTR_ERR(hwmon));
 
-	if (priv->tensor_modes)
+	if (priv->tensor_modes) {
+		priv->md5 = crypto_alloc_shash("md5", 0, 0);
+		if (IS_ERR(priv->md5)) {
+			dev_info(dev, "no MD5 (%ld), loads go around the RP2040 cache\n",
+				 PTR_ERR(priv->md5));
+			priv->md5 = NULL;
+		}
 		schedule_work(&priv->load_work);
+	}
 
 	return 0;
 
@@ -1620,6 +1810,7 @@ static void imx500_remove(struct i2c_client *client)
 
 	priv->removing = true;
 	cancel_work_sync(&priv->load_work);
+	crypto_free_shash(priv->md5);
 	priv->fw_loaded = false;
 	imx500_power_off(s_data);
 	tegracam_v4l2subdev_unregister(priv->tc_dev);
@@ -1662,6 +1853,7 @@ module_i2c_driver(imx500_i2c_driver);
 
 MODULE_FIRMWARE(IMX500_FW_LOADER_NAME);
 MODULE_FIRMWARE(IMX500_FW_MAIN_NAME);
+MODULE_SOFTDEP("pre: md5");
 MODULE_DESCRIPTION("Sony IMX500 sensor driver for NVIDIA Tegra");
 MODULE_AUTHOR("Artur Andrzejczak <andrzejczak.artur@gmail.com>");
 MODULE_LICENSE("GPL");
