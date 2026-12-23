@@ -9,8 +9,12 @@ the sensor is not supported.
 
 ## Status
 
-Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768) with JetPack 7.2
-(L4T r39.2.1, kernel 6.8.12), camera in CAM0.
+Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768), camera in CAM0.
+
+| JetPack | L4T | Kernel | Raw V4L2 | Argus |
+|---|---|---|---|---|
+| 6.2.2 | r36.5.0 | 5.15.185 | yes | yes |
+| 7.2 | r39.2.1 | 6.8.12 | yes | no |
 
 | Mode | Size | Frame rate |
 |---|---|---|
@@ -78,6 +82,29 @@ before the stream starts is applied only with `override_enable=1`. The
 exposure is limited to the frame period and follows it when the frame
 rate changes.
 
+Argus leaves `bypass_mode` and `override_enable` set. With `bypass_mode`
+set a raw capture receives no frames. Clear both after an Argus session:
+
+```
+v4l2-ctl -d /dev/video0 --set-ctrl=bypass_mode=0,override_enable=0
+```
+
+## Argus
+
+On JetPack 6 the camera also works through Argus and the ISP. The
+GStreamer element comes from the package `nvidia-l4t-gstreamer`.
+
+```
+gst-launch-1.0 nvarguscamerasrc sensor-mode=1 num-buffers=30 ! \
+    'video/x-raw(memory:NVMM),width=2016,height=1520,framerate=30/1' ! \
+    nvjpegenc ! multifilesink location=frame_%02d.jpg
+```
+
+NVIDIA ships no ISP tuning for the IMX500. The overlay names the IMX477
+module in its `badge` property, and Argus then applies the IMX477 tuning.
+Both sensors have 4056x3040 pixels of 1.55 um. With a badge Argus does
+not know, the image has a raised black level and weak colour.
+
 ## Orientation
 
 The sensor node in `dt/orin/tegra234-p3767-imx500-overlay.dts` takes two
@@ -119,9 +146,10 @@ end of some lines.
 
 - Image capture only. Loading firmware and a network into the sensor and
   receiving its output tensors are not implemented.
-- Raw V4L2 capture only. Argus does not start with this sensor. JetPack 7
-  needs an ISP tuning file for each sensor, and NVIDIA ships none for the
-  IMX500.
+- On JetPack 7 only raw V4L2 capture works. Argus on JetPack 7 selects
+  ISP tuning by sensor mode. The IMX477 tuning file from NVIDIA covers
+  3840x2160 and 1920x1080 only, and Argus does not start with the two
+  modes of this driver.
 - One camera, in CAM0.
 
 ## Origin and license
