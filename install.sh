@@ -10,7 +10,8 @@
 #
 # Builds the module, merges the overlay onto a copy of the booted device
 # tree and points the default extlinux entry at that copy. The stock tree
-# and a backup of extlinux.conf stay in place.
+# and a backup of extlinux.conf stay in place. On JetPack 7 it also writes
+# an Argus tuning file and points nvargus-daemon at it.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -33,6 +34,9 @@ EXT=/boot/extlinux/extlinux.conf
 OV=/boot/kernel-imx500-merged.dtb
 PRISTINE=/boot/kernel-imx500-base.dtb
 BASE_SRC=/boot/kernel-imx500-base.src
+NITO_DIR=/var/nvidia/nvcam/settings
+NITO=$NITO_DIR/imx500.nito
+NITO_CONF=/etc/systemd/system/nvargus-daemon.service.d/imx500-nito.conf
 [ -r "$EXT" ] || { echo "ERROR: $EXT not found; this installer selects the DTB through it" >&2; exit 1; }
 # Only the entry DEFAULT names is read and edited. Without DEFAULT that is
 # the first LABEL.
@@ -58,6 +62,7 @@ case "$compat" in
 	*p3767*)
 		BOARD=orin
 		DTS=dt/orin/tegra234-p3767-imx500-overlay.dts
+		SENSOR=/bus@0/cam_i2cmux/i2c@0/imx500_a@1a
 		# Without an FDT line the board boots the tree it was flashed
 		# with. Flashing leaves a copy in /boot/dtb. Boards set up another
 		# way fall back to the running tree.
@@ -91,6 +96,12 @@ if [ -n "$UNINSTALL" ]; then
 	depmod -a "$KVER"
 	rmmod imx500 2>/dev/null || true
 	echo "removed the module and the files under /boot"
+	if [ -e "$NITO_CONF" ]; then
+		rm -f "$NITO_CONF" "$NITO"
+		rmdir --ignore-fail-on-non-empty "$(dirname "$NITO_CONF")"
+		systemctl daemon-reload
+		echo "removed the Argus tuning file and the nvargus-daemon drop-in"
+	fi
 	echo
 	echo "Uninstalled. Reboot to go back to the stock device tree."
 	exit 0
@@ -196,6 +207,32 @@ awk -v ov="$OV" -v want="$LABEL" "$entry_awk"'
 cat "$EXT.new" > "$EXT"
 rm -f "$EXT.new"
 grep -qF "$OV" "$EXT" || { echo "ERROR: could not add FDT entry to $EXT" >&2; exit 1; }
+
+# Argus on JetPack 7 picks the ISP tuning by the size and the highest frame
+# rate of each mode. The variable applies to every camera Argus opens.
+if grep -q "^# R39 " /etc/nv_tegra_release; then
+	echo "== Argus tuning file =="
+	if [ -r "$NITO_DIR/imx477.nito" ]; then
+		modes=()
+		for m in $(fdtget -l "$OV" "$SENSOR" | grep '^mode[0-9]' | sort -V); do
+			w=$(fdtget -t s "$OV" "$SENSOR/$m" active_w)
+			h=$(fdtget -t s "$OV" "$SENSOR/$m" active_h)
+			fps=$(fdtget -t s "$OV" "$SENSOR/$m" max_framerate)
+			modes+=("${w}x${h}@$(awk "BEGIN { print $fps / 1000000 }")")
+		done
+		[ ${#modes[@]} -gt 0 ] || { echo "ERROR: no modes under $SENSOR in $OV" >&2; exit 1; }
+		python3 tools/make-nito.py -o "$NITO" "${modes[@]}"
+		mkdir -p "$(dirname "$NITO_CONF")"
+		printf '[Service]\nEnvironment=NVCAMERA_NITO_PATH=%s\n' "$NITO" > "$NITO_CONF"
+		systemctl daemon-reload
+		if [ -e "$NITO_DIR/camera_overrides.isp" ]; then
+			echo "NOTE: $NITO_DIR/camera_overrides.isp is applied to every sensor."
+			echo "  Argus does not start with one written for another sensor."
+		fi
+	else
+		echo "no $NITO_DIR/imx477.nito, skipping (Argus is not installed)"
+	fi
+fi
 
 echo
 echo "Installed ($BOARD). Reboot, then test with:"
