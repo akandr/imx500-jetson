@@ -14,7 +14,7 @@ Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768), camera in CAM0.
 | JetPack | L4T | Kernel | Raw V4L2 | Argus |
 |---|---|---|---|---|
 | 6.2.2 | r36.5.0 | 5.15.185 | yes | yes |
-| 7.2 | r39.2.1 | 6.8.12 | yes | no |
+| 7.2 | r39.2.1 | 6.8.12 | yes | yes |
 
 | Mode | Size | Default frame rate | Highest frame rate |
 |---|---|---|---|
@@ -132,8 +132,8 @@ that reaches the board. The tool needs python3 with numpy and PIL.
 
 ## Argus
 
-On JetPack 6 the camera also works through Argus and the ISP. The
-GStreamer element comes from the package `nvidia-l4t-gstreamer`.
+The camera also works through Argus and the ISP. The GStreamer element
+comes from the package `nvidia-l4t-gstreamer`.
 
 ```
 gst-launch-1.0 nvarguscamerasrc sensor-mode=1 num-buffers=30 ! \
@@ -141,10 +141,25 @@ gst-launch-1.0 nvarguscamerasrc sensor-mode=1 num-buffers=30 ! \
     nvjpegenc ! multifilesink location=frame_%02d.jpg
 ```
 
-NVIDIA ships no ISP tuning for the IMX500. The overlay names the IMX477
-module in its `badge` property, and Argus then applies the IMX477 tuning.
-Both sensors have 4056x3040 pixels of 1.55 um. With a badge Argus does
-not know, the image has a raised black level and weak colour.
+NVIDIA ships no ISP tuning for the IMX500. The driver uses the tuning of
+the IMX477. Both sensors have 4056x3040 pixels of 1.55 um.
+
+On JetPack 6 the overlay names the IMX477 module in its `badge` property
+and Argus applies that tuning. With a badge Argus does not know, the image
+has a raised black level and weak colour.
+
+On JetPack 7 the tuning comes from a NITO file. Argus picks a set in it by
+the size and the highest frame rate of the sensor mode, and the IMX477
+file lists 3840x2160 and 1920x1080 only. The installer runs
+`tools/make-nito.py`. The tool copies the IMX477 file of the board to
+`/var/nvidia/nvcam/settings/imx500.nito` and replaces the mode list with
+the modes of this driver. The installer then adds a drop-in that sets
+`NVCAMERA_NITO_PATH` for `nvargus-daemon`. The variable applies to every
+camera Argus opens. The file depends on the modes in the overlay, and the
+installer writes it again on every run.
+
+A `camera_overrides.isp` in `/var/nvidia/nvcam/settings` is applied to
+every sensor. Argus does not start with one written for another sensor.
 
 ## Orientation
 
@@ -172,7 +187,9 @@ The script measures the frame rate of both modes at the default, the
 highest and the lowest setting and checks that no frame is missing. At the
 highest frame rate it compares a frame of the sensor's solid-colour test
 pattern with the programmed values, pixel for pixel. It reads the sensor
-temperature and fails on any VI error in the kernel log.
+temperature and fails on any VI error in the kernel log. Where the Argus
+GStreamer source is installed it also counts the frames Argus delivers in
+each mode.
 
 ## Notes
 
@@ -194,10 +211,8 @@ leave about 60 lines. They were tested on one camera.
 
 - Image capture only. Loading firmware and a network into the sensor and
   receiving its output tensors are not implemented.
-- On JetPack 7 only raw V4L2 capture works. Argus on JetPack 7 selects
-  ISP tuning by sensor mode. The IMX477 tuning file from NVIDIA covers
-  3840x2160 and 1920x1080 only, and Argus does not start with the two
-  modes of this driver.
+- Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
+  the IMX500.
 - Raw capture has manual exposure and gain. The sensor's own automatic
   exposure and white balance need its firmware.
 - One camera, in CAM0.
@@ -226,3 +241,6 @@ following work:
   device-tree overlay follows NVIDIA's
   `tegra234-p3767-camera-p3768-imx219-A` overlay. Both are from Jetson
   Linux, Copyright NVIDIA Corporation, GPL-2.0.
+
+The Argus tuning file is built on the board from the file NVIDIA installs
+there. This repository holds no NVIDIA tuning data.
