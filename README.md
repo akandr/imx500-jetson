@@ -3,18 +3,19 @@
 Linux driver for the Sony IMX500 (Raspberry Pi AI Camera) on NVIDIA Jetson.
 
 The driver registers the sensor with NVIDIA's tegracam framework and
-delivers RAW10 Bayer frames through V4L2. The sensor runs in its
-image-only mode and needs no firmware files. Running a neural network in
-the sensor is not supported.
+delivers RAW10 Bayer frames through V4L2. By default the sensor runs in
+its image-only mode and needs no firmware files. With the tensor overlay
+the sensor also runs a neural network, and every frame carries the output
+of the network in lines after the image.
 
 ## Status
 
 Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768), camera in CAM0.
 
-| JetPack | L4T | Kernel | Raw V4L2 | Argus |
-|---|---|---|---|---|
-| 6.2.2 | r36.5.0 | 5.15.185 | yes | yes |
-| 7.2 | r39.2.1 | 6.8.12 | yes | yes |
+| JetPack | L4T | Kernel | Raw V4L2 | Argus | Neural network |
+|---|---|---|---|---|---|
+| 6.2.2 | r36.5.0 | 5.15.185 | yes | yes | not tested |
+| 7.2 | r39.2.1 | 6.8.12 | yes | yes | yes |
 
 | Mode | Size | Default frame rate | Highest frame rate |
 |---|---|---|---|
@@ -161,6 +162,117 @@ installer writes it again on every run.
 A `camera_overrides.isp` in `/var/nvidia/nvcam/settings` is applied to
 every sensor. Argus does not start with one written for another sensor.
 
+## Neural network
+
+The IMX500 runs a neural network on its own processor and sends the
+result with every frame. This needs the sensor firmware and a network
+file. Neither is part of this repository. Raspberry Pi distributes both:
+`imx500_loader.fpk` and `imx500_firmware.fpk` in the Debian package
+`imx500-firmware`, and the network files in
+[raspberrypi/imx500-models](https://github.com/raspberrypi/imx500-models).
+
+```
+wget https://archive.raspberrypi.com/debian/pool/main/i/imx500-firmware/imx500-firmware_0.FF23+3_all.deb
+dpkg-deb -x imx500-firmware_0.FF23+3_all.deb fw
+sudo cp fw/usr/lib/firmware/imx500_*.fpk /lib/firmware/
+wget https://github.com/raspberrypi/imx500-models/raw/main/imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk
+sudo cp imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk /lib/firmware/
+sudo ln -s imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk \
+    /lib/firmware/imx500_network.rpk
+sudo ./install.sh --tensors
+sudo reboot
+```
+
+`--tensors` adds a second overlay. It appends lines for the tensors to
+both modes and stops the frame rate at the default:
+
+| Mode | Size | Image | Tensor lines | Frame rate |
+|---|---|---|---|---|
+| 0 | 4032x3168 | 4032x3040 | 128 | 0.5 to 10 fps |
+| 1 | 2016x1776 | 2016x1520 | 256 | 0.5 to 30 fps |
+
+### Loading
+
+The driver loads the firmware and `imx500_network.rpk` when it probes.
+The module parameter `network` names another file. The first stream after
+boot waits for the load.
+
+A write to the sysfs file `network` of the sensor loads another network.
+The write returns when the network is loaded. It fails with `EBUSY`
+during a stream. The file reads back the name of the loaded network.
+
+```
+echo imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk |
+    sudo tee /sys/bus/i2c/drivers/imx500/*/network
+```
+
+The data goes through the RP2040 of the camera module over I2C, at about
+40 kB/s. The firmware takes about 10 s and a network 25 s for each
+megabyte. The SSD MobileNet file above takes 101 s.
+
+A reset clears the firmware. A sensor with firmware stays in standby
+between streams and is reset when the driver is removed.
+
+### Frame layout
+
+The rows after the image hold one byte in the upper 8 bits of each 16-bit
+sample. In mode 0 the first 2560 samples of a row carry data.
+
+| Rows | Content |
+|---|---|
+| first | KPI line with the run times of the network |
+| next | input tensor: a header row, then the image the network received |
+| next | output tensors: a header row, then each tensor from a new row |
+| last | PQ line |
+
+A header marks its tensor as valid in the frames with a new result. The
+driver leaves the input tensor out when a mode has too few lines for both.
+The lines of a mode are `active_h` in
+`dt/orin/tegra234-p3767-imx500-tensors-overlay.dts` less the image height.
+
+`tools/tensors.py` reads the tensors from a raw capture. It saves the
+input tensor as a PNG and the output tensors as a NumPy archive:
+
+```
+v4l2-ctl -d /dev/video0 \
+    --set-fmt-video=width=2016,height=1776,pixelformat=RG10 \
+    --stream-mmap --stream-count=20 --stream-to=frames.raw
+tools/tensors.py frames.raw 2016 1776 --input input.png --save output.npz
+```
+
+```
+frame 18: input tensor input_7:0, 320x320x3
+frame 19: output of ssdmobilenetv2fpnlite320x320_custom_pp_no_bg_mctq_Keras, network 13.6 ms, DSP 12.4 ms
+  0 d_post_process/NMS:0 100x4: [0.722 0.005 0.996 0.215 0.961 0.43  0.997 0.458]
+  1 d_post_process/NMS:0 100: [0.27  0.223 0.184 0.148 0.148 0.148 0.121 0.121]
+  2 d_post_process/NMS:0 100: [ 1.  0. 61.  0.  0. 86.  0.  0.]
+  3 d_post_process/NMS:0 1: [100.]
+```
+
+The tool prints the tensors as the network defines them. For this network
+they are 100 boxes, their scores, their class numbers and a count.
+
+With the SSD MobileNet file every second frame carries a new result at
+30 fps in mode 1, and every frame at 10 fps in mode 0.
+
+### Network input
+
+The network receives the whole image, scaled by the sensor. The sensor
+does not balance the colours of this image by itself. The module
+parameters `wb_red` and `wb_blue` set the gains of red and blue against
+green, in units of 1/256. The defaults 534 and 428 are the gains for
+4500 K in the IMX500 tuning file of Raspberry Pi's libcamera. A new value
+applies from the next stream start.
+
+```
+echo 620 | sudo tee /sys/module/imx500/parameters/wb_red
+```
+
+Exposure and analogue gain act on the network input as well.
+
+Argus delivers the frames of both tensor modes. The ISP treats the tensor
+lines as image lines.
+
 ## Orientation
 
 The sensor node in `dt/orin/tegra234-p3767-imx500-overlay.dts` takes two
@@ -189,7 +301,8 @@ highest frame rate it compares a frame of the sensor's solid-colour test
 pattern with the programmed values, pixel for pixel. It reads the sensor
 temperature and fails on any VI error in the kernel log. Where the Argus
 GStreamer source is installed it also counts the frames Argus delivers in
-each mode.
+each mode. With the tensor overlay it tests up to the default frame rate
+and counts the frames with valid output tensors.
 
 ## Notes
 
@@ -207,14 +320,40 @@ driver keeps at least 1117 lines of vertical blanking. In image-only mode
 the sensor works with less, and the highest frame rates of this driver
 leave about 60 lines. They were tested on one camera.
 
+tegra-capture-vi accepts lines of a second CSI data type before the image
+only. The sensor sends its tensor lines after the image. The driver sets
+their data type to RAW10, and the VI stores them as image lines.
+
+tegra-capture-vi waits 2.5 s for the first frame of a stream. On
+JetPack 7 it drops every later frame once that time has passed. A load
+takes longer, so the driver loads at probe and on a write to `network`,
+never at a stream start.
+
+tegra-capture-vi does not take its queued buffers back when the power-on
+callback of a sensor driver fails. vb2 frees them, and the next stream
+writes to freed memory. One such failure ended in a kernel panic on
+JetPack 7. The power-on callback of this driver returns no error. A
+failure is reported by the first register write of the stream start.
+
+A stream start in a mode with tensor lines fails when no network is
+loaded. After a failed stream start tegra-capture-vi on JetPack 7 leaves
+the CSI receiver started, and the next stream start logs a warning from
+the V4L2 core. When a firmware load has reset the sensor in between, that
+stream delivers no frames and the one after it works. A reboot after
+copying the firmware files avoids this.
+
 ## Limitations
 
-- Image capture only. Loading firmware and a network into the sensor and
-  receiving its output tensors are not implemented.
+- The firmware and network files are not part of this repository.
+- A network load takes 25 s for each megabyte. The block cache of the
+  RP2040 is not used.
+- The tensor overlay was tested on JetPack 7 only, with two network
+  files: `imx500_network_inputtensoronly.rpk` and
+  `imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk`.
 - Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
   the IMX500.
-- Raw capture has manual exposure and gain. The sensor's own automatic
-  exposure and white balance need its firmware.
+- Exposure, gain and white balance are manual. The sensor's own automatic
+  exposure and white balance are not supported.
 - One camera, in CAM0.
 
 ## Origin and license
@@ -228,13 +367,19 @@ Development was assisted with Claude.
 The driver is new code for the tegracam framework. It builds on the
 following work:
 
-- Register sequences, timing constants and the sensor start-up order come
-  from the IMX500 driver in the Raspberry Pi kernel,
+- Register sequences, timing constants, the sensor start-up order and
+  the firmware download sequence come from the IMX500 driver in the
+  Raspberry Pi kernel,
   [`drivers/media/i2c/imx500.c`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/media/i2c/imx500.c),
   Copyright (C) 2024 Raspberry Pi Ltd, GPL-2.0.
 - The RP2040 command format comes from
   [`drivers/spi/spi-rp2040-gpio-bridge.c`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/spi/spi-rp2040-gpio-bridge.c)
   in the same tree, Copyright (C) 2023, 2024 Raspberry Pi Ltd, GPL-2.0+.
+- The layout of the tensor lines follows `imx500_tensor_parser.cpp` and
+  its flatbuffer schema in
+  [Raspberry Pi's libcamera](https://github.com/raspberrypi/libcamera/tree/next/src/ipa/rpi/cam_helper/imx500_tensor_parser),
+  Copyright (C) 2024 Raspberry Pi Ltd, BSD-2-Clause. The default white
+  balance gains come from the tuning file `imx500.json` in the same tree.
 - The address and range of the temperature register are documented in
   [`libcamera_image_sensor_register.h`](https://github.com/SonySemiconductorSolutions/senscord-rpicam-imx500/blob/main/public/component/libcamera_image/src/libcamera_image_sensor_register.h)
   of Sony's senscord-rpicam-imx500, Copyright 2023 Sony Semiconductor
