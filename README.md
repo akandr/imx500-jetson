@@ -1,5 +1,7 @@
 # imx500-jetson
 
+[![build](https://github.com/akandr/imx500-jetson/actions/workflows/build.yml/badge.svg)](https://github.com/akandr/imx500-jetson/actions/workflows/build.yml)
+
 Linux driver for the Sony IMX500 (Raspberry Pi AI Camera) on NVIDIA Jetson.
 
 The driver registers the sensor with NVIDIA's tegracam framework and
