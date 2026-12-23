@@ -39,6 +39,8 @@
 #define IMX500_REG_EXPOSURE		0x0202
 #define IMX500_REG_ANALOG_GAIN		0x0204
 #define IMX500_REG_FRAME_LENGTH		0x0340
+#define IMX500_REG_LONG_EXP_CIT_SHIFT	0x3100
+#define IMX500_REG_LONG_EXP_SHIFT	0x3210
 #define IMX500_REG_IMAGE_ONLY_MODE	0xa700
 
 /*
@@ -48,6 +50,7 @@
  */
 #define IMX500_PIXEL_RATE		744000000ULL
 #define IMX500_FRAME_LENGTH_MAX		0xffdc
+#define IMX500_LONG_EXP_SHIFT_MAX	7
 #define IMX500_EXPOSURE_MIN		8
 #define IMX500_EXPOSURE_OFFSET		22	/* lines below frame length */
 /*
@@ -108,6 +111,7 @@ struct imx500 {
 	struct i2c_client		*bridge;
 	struct gpio_desc		*enable_gpio;
 	u32				frame_length;
+	unsigned int			long_exp_shift;
 	s64				exposure;
 	struct camera_common_data	*s_data;
 	struct tegracam_device		*tc_dev;
@@ -287,6 +291,7 @@ static int imx500_set_exposure(struct tegracam_device *tc_dev, s64 val)
 	const struct sensor_mode_properties *mode =
 		&s_data->sensor_props.sensor_modes[s_data->mode_prop_idx];
 	const struct imx500_timing *t = &imx500_timings[s_data->mode];
+	unsigned int shift = priv->long_exp_shift;
 	u64 lines, max_lines;
 
 	if (!mode->control_properties.exposure_factor) {
@@ -299,17 +304,19 @@ static int imx500_set_exposure(struct tegracam_device *tc_dev, s64 val)
 
 	if (!priv->frame_length)
 		priv->frame_length = t->height + IMX500_VBLANK_MIN;
-	max_lines = priv->frame_length - IMX500_EXPOSURE_OFFSET;
 
+	/* The register counts units of 2^shift lines, like the frame length. */
 	lines = div64_u64(val * IMX500_PIXEL_RATE,
 			  (u64)mode->control_properties.exposure_factor *
-			  t->line_length);
+			  t->line_length) >> shift;
+	max_lines = (priv->frame_length >> shift) - IMX500_EXPOSURE_OFFSET;
 	if (lines < IMX500_EXPOSURE_MIN)
 		lines = IMX500_EXPOSURE_MIN;
 	else if (lines > max_lines)
 		lines = max_lines;
 
-	dev_dbg(tc_dev->dev, "exposure %lld us, %llu lines\n", val, lines);
+	dev_dbg(tc_dev->dev, "exposure %lld us, %llu lines << %u\n", val,
+		lines, shift);
 
 	return imx500_write_reg16(s_data, IMX500_REG_EXPOSURE, lines);
 }
@@ -321,6 +328,7 @@ static int imx500_set_frame_rate(struct tegracam_device *tc_dev, s64 val)
 	const struct sensor_mode_properties *mode =
 		&s_data->sensor_props.sensor_modes[s_data->mode_prop_idx];
 	const struct imx500_timing *t = &imx500_timings[s_data->mode];
+	unsigned int shift = 0;
 	u64 frame_length;
 	int err;
 
@@ -333,16 +341,33 @@ static int imx500_set_frame_rate(struct tegracam_device *tc_dev, s64 val)
 
 	if (frame_length < t->height + IMX500_VBLANK_MIN)
 		frame_length = t->height + IMX500_VBLANK_MIN;
-	else if (frame_length > IMX500_FRAME_LENGTH_MAX)
+
+	/*
+	 * A frame longer than the register holds is counted in units of
+	 * 2^shift lines. The same shift then applies to the exposure.
+	 */
+	while (frame_length >> shift > IMX500_FRAME_LENGTH_MAX &&
+	       shift < IMX500_LONG_EXP_SHIFT_MAX)
+		shift++;
+	frame_length >>= shift;
+	if (frame_length > IMX500_FRAME_LENGTH_MAX)
 		frame_length = IMX500_FRAME_LENGTH_MAX;
 
-	dev_dbg(tc_dev->dev, "frame rate %lld, %llu lines\n", val, frame_length);
+	dev_dbg(tc_dev->dev, "frame rate %lld, %llu lines << %u\n", val,
+		frame_length, shift);
 
 	err = imx500_write_reg16(s_data, IMX500_REG_FRAME_LENGTH, frame_length);
+	if (!err)
+		err = imx500_write_reg(s_data, IMX500_REG_LONG_EXP_CIT_SHIFT,
+				       shift);
+	if (!err)
+		err = imx500_write_reg(s_data, IMX500_REG_LONG_EXP_SHIFT,
+				       shift);
 	if (err)
 		return err;
 
-	priv->frame_length = frame_length;
+	priv->frame_length = frame_length << shift;
+	priv->long_exp_shift = shift;
 
 	/* The frame length bounds the exposure. */
 	if (priv->exposure)
@@ -391,6 +416,7 @@ static int imx500_power_off(struct camera_common_data *s_data)
 	imx500_bridge_gpio(priv, 0, RP2040_GPIO_RESET);
 	imx500_bridge_gpio(priv, 0, RP2040_GPIO_CLK_EN);
 	priv->frame_length = 0;
+	priv->long_exp_shift = 0;
 	priv->exposure = 0;
 
 	pw->state = SWITCH_OFF;
