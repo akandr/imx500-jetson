@@ -23,6 +23,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
+#include <linux/version.h>
 
 #include <media/tegra_v4l2_camera.h>
 #include <media/tegracam_core.h>
@@ -665,13 +666,27 @@ static const struct i2c_device_id imx500_id[] = {
 };
 MODULE_DEVICE_TABLE(i2c, imx500_id);
 
+/* The 5.15 kernel of JetPack 6 has the older i2c_driver callbacks. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+static int imx500_remove_int(struct i2c_client *client)
+{
+	imx500_remove(client);
+	return 0;
+}
+#endif
+
 static struct i2c_driver imx500_i2c_driver = {
 	.driver = {
 		.name = "imx500",
 		.of_match_table = imx500_of_match,
 	},
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+	.probe_new = imx500_probe,
+	.remove = imx500_remove_int,
+#else
 	.probe = imx500_probe,
 	.remove = imx500_remove,
+#endif
 	.id_table = imx500_id,
 };
 module_i2c_driver(imx500_i2c_driver);
