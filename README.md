@@ -107,6 +107,28 @@ set a raw capture receives no frames. Clear both after an Argus session:
 v4l2-ctl -d /dev/video0 --set-ctrl=bypass_mode=0,override_enable=0
 ```
 
+## Test pattern
+
+The control `test_pattern` replaces the image with a pattern from the
+sensor:
+
+| Value | Pattern |
+|---|---|
+| 0 | off |
+| 1 | solid colour |
+| 2 | eight vertical colour bars |
+| 3 | colour bars that fade to grey |
+| 4 | pseudorandom sequence (PN9) |
+
+```
+v4l2-ctl -d /dev/video0 --set-ctrl=test_pattern=2
+```
+
+`red_pixel_value`, `green_red_pixel_value`, `blue_pixel_value` and
+`green_blue_pixel_value` set the solid colour. They take 12 bits, and the
+sensor sends the upper 10. A colour bar is 506 pixels wide in both modes,
+so a frame of mode 1 shows the first four bars.
+
 ## Temperature
 
 The sensor reports its temperature through a hwmon device named `imx500`.
@@ -206,9 +228,19 @@ echo imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk |
     sudo tee /sys/bus/i2c/drivers/imx500/*/network
 ```
 
-The data goes through the RP2040 of the camera module over I2C, at about
-40 kB/s. The firmware takes about 10 s and a network 25 s for each
-megabyte. The SSD MobileNet file above takes 101 s.
+The data goes to the sensor through the RP2040 of the camera module. The
+RP2040 keeps the blocks of every file it has sent in its flash and sends
+them from there the next time:
+
+| Load | Time |
+|---|---|
+| first load of a file, over I2C | 32 s for each megabyte |
+| SSD MobileNet (3962 kB), from the flash | 2.2 s |
+| SqueezeNet (1566 kB), from the flash | 1.0 s |
+| module load to a loaded SSD MobileNet, firmware included, from the flash | 3.9 s |
+
+The cache needs MD5 in the kernel (`CONFIG_CRYPTO_MD5`). Without it every
+load goes over I2C.
 
 A reset clears the firmware. A sensor with firmware stays in standby
 between streams and is reset when the driver is removed.
@@ -298,11 +330,12 @@ sudo tests/capture-check.sh
 The script measures the frame rate of both modes at the default, the
 highest and the lowest setting and checks that no frame is missing. At the
 highest frame rate it compares a frame of the sensor's solid-colour test
-pattern with the programmed values, pixel for pixel. It reads the sensor
-temperature and fails on any VI error in the kernel log. Where the Argus
-GStreamer source is installed it also counts the frames Argus delivers in
-each mode. With the tensor overlay it tests up to the default frame rate
-and counts the frames with valid output tensors.
+pattern with the programmed values, pixel for pixel. It switches a running
+stream to the colour bars and checks that they are vertical. It reads the
+sensor temperature and fails on any VI error in the kernel log. Where the
+Argus GStreamer source is installed it also counts the frames Argus
+delivers in each mode. With the tensor overlay it tests up to the default
+frame rate and counts the frames with valid output tensors.
 
 ## Notes
 
@@ -342,14 +375,19 @@ the V4L2 core. When a firmware load has reset the sensor in between, that
 stream delivers no frames and the one after it works. A reboot after
 copying the firmware files avoids this.
 
+A control call on the video device is slow while a stream of mode 0 runs.
+With `v4l2-ctl` on JetPack 7 a read or a write took 0.6 to 1.9 s. In mode 1
+it took 6 ms.
+
 ## Limitations
 
 - The firmware and network files are not part of this repository.
-- A network load takes 25 s for each megabyte. The block cache of the
-  RP2040 is not used.
-- The tensor overlay was tested on JetPack 7 only, with two network
-  files: `imx500_network_inputtensoronly.rpk` and
-  `imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk`.
+- The first load of a network file takes 32 s for each megabyte. The
+  number of files the RP2040 keeps in its flash was not measured.
+- The tensor overlay was tested on JetPack 7 only, with three network
+  files: `imx500_network_inputtensoronly.rpk`,
+  `imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk` and
+  `imx500_network_squeezenet1.0.rpk`.
 - Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
   the IMX500.
 - Exposure, gain and white balance are manual. The sensor's own automatic
@@ -372,7 +410,7 @@ following work:
   Raspberry Pi kernel,
   [`drivers/media/i2c/imx500.c`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/media/i2c/imx500.c),
   Copyright (C) 2024 Raspberry Pi Ltd, GPL-2.0.
-- The RP2040 command format comes from
+- The RP2040 command format and its block cache protocol come from
   [`drivers/spi/spi-rp2040-gpio-bridge.c`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/spi/spi-rp2040-gpio-bridge.c)
   in the same tree, Copyright (C) 2023, 2024 Raspberry Pi Ltd, GPL-2.0+.
 - The layout of the tensor lines follows `imx500_tensor_parser.cpp` and
