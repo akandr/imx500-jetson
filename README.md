@@ -25,7 +25,7 @@ Other Jetson boards are not supported yet.
 
 ![ColorChecker frame](docs/colorchecker.jpg)
 
-A 4032x3040 frame converted with `tools/raw2png.py`.
+Part of a 4032x3040 frame converted with `tools/raw2png.py`.
 
 ## Install
 
