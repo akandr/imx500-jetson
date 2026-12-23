@@ -1,0 +1,252 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ *
+ * Sony IMX500 (Raspberry Pi AI Camera) in CAM0 of the Jetson Orin Nano /
+ * Orin NX Developer Kit (P3767 + P3768), JetPack 7.
+ *
+ * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+ *
+ * The camera graph follows NVIDIA's overlay for the same connector:
+ *   tegra234-p3767-camera-p3768-imx219-A
+ *   Copyright (c) 2022-2023, NVIDIA CORPORATION & AFFILIATES
+ *
+ * pix_clk_hz is the CSI-2 link rate, 888 Mb/s on each of two lanes at 10
+ * bits a pixel, and line_length is the line period at that rate. The
+ * driver takes exposure and frame timing from the sensor's own clock.
+ */
+
+/ {
+	overlay-name = "Camera IMX500 (Raspberry Pi AI Camera)";
+	jetson-header-name = "Jetson 22pin CSI Connector";
+	compatible = "nvidia,p3768-0000+p3767-0000",
+		     "nvidia,p3768-0000+p3767-0001",
+		     "nvidia,p3768-0000+p3767-0003",
+		     "nvidia,p3768-0000+p3767-0004",
+		     "nvidia,p3768-0000+p3767-0005",
+		     "nvidia,p3768-0000+p3767-0000-super",
+		     "nvidia,p3768-0000+p3767-0001-super",
+		     "nvidia,p3768-0000+p3767-0003-super",
+		     "nvidia,p3768-0000+p3767-0004-super",
+		     "nvidia,p3768-0000+p3767-0005-super";
+
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+
+			tegra-capture-vi {
+				num-channels = <1>;
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						reg = <0>;
+						imx500_vi_in0: endpoint {
+							port-index = <1>;
+							bus-width = <2>;
+							remote-endpoint =
+								<&imx500_csi_out0>;
+						};
+					};
+				};
+			};
+
+			tegra-camera-platform {
+				compatible = "nvidia, tegra-camera-platform";
+
+				modules {
+					module0 {
+						badge = "jakku_front_IMX500";
+						position = "front";
+						orientation = "1";
+
+						drivernode0 {
+							pcl_id = "v4l2_sensor";
+							sysfs-device-tree =
+								"/sys/firmware/devicetree/base/bus@0/cam_i2cmux/i2c@0/imx500_a@1a";
+						};
+					};
+				};
+			};
+
+			bus@0 {
+
+				host1x@13e00000 {
+
+					nvcsi@15a00000 {
+						num-channels = <1>;
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						channel@0 {
+							reg = <0>;
+							ports {
+								#address-cells = <1>;
+								#size-cells = <0>;
+
+								port@0 {
+									reg = <0>;
+									imx500_csi_in0: endpoint@0 {
+										port-index = <1>;
+										bus-width = <2>;
+										remote-endpoint =
+											<&imx500_out0>;
+									};
+								};
+								port@1 {
+									reg = <1>;
+									imx500_csi_out0: endpoint@1 {
+										remote-endpoint =
+											<&imx500_vi_in0>;
+									};
+								};
+							};
+						};
+					};
+				};
+
+				cam_i2cmux {
+					status = "okay";
+					compatible = "i2c-mux-gpio";
+					#address-cells = <1>;
+					#size-cells = <0>;
+					mux-gpios = <&gpio_aon 0x13 0>;
+					i2c-parent = <&cam_i2c>;
+
+					i2c@0 {
+						status = "okay";
+						reg = <0>;
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						imx500_a@1a {
+							compatible = "sony,imx500";
+							reg = <0x1a>;
+
+							devnode = "video0";
+
+							/* 4032 x 3040 at 1.55 um */
+							physical_w = "6.250";
+							physical_h = "4.712";
+
+							sensor_model = "imx500";
+
+							/* CAM0_PWDN */
+							enable-gpios = <&gpio 0x3e 0>;
+
+							mode0 { /* IMX500_MODE_4032x3040 */
+								mclk_khz = "24000";
+								num_lanes = "2";
+								tegra_sinterface = "serial_b";
+								lane_polarity = "6";
+								phy_mode = "DPHY";
+								discontinuous_clk = "yes";
+								dpcm_enable = "false";
+								cil_settletime = "0";
+
+								active_w = "4032";
+								active_h = "3040";
+								mode_type = "bayer";
+								pixel_phase = "rggb";
+								csi_pixel_bit_depth = "10";
+								readout_orientation = "0";
+								line_length = "4273";
+								inherent_gain = "1";
+								mclk_multiplier = "7.4";
+								pix_clk_hz = "177600000";
+
+								gain_factor = "16";
+								framerate_factor = "1000000";
+								exposure_factor = "1000000";
+								min_gain_val = "16";
+								max_gain_val = "356";
+								step_gain_val = "1";
+								default_gain = "16";
+								min_hdr_ratio = "1";
+								max_hdr_ratio = "1";
+								min_framerate = "1000000";
+								max_framerate = "10000000";
+								step_framerate = "1";
+								default_framerate = "10000000";
+								min_exp_time = "193";
+								max_exp_time = "500000";
+								step_exp_time = "1";
+								default_exp_time = "16666";
+
+								embedded_metadata_height = "2";
+							};
+							mode1 { /* IMX500_MODE_2016x1520 */
+								mclk_khz = "24000";
+								num_lanes = "2";
+								tegra_sinterface = "serial_b";
+								lane_polarity = "6";
+								phy_mode = "DPHY";
+								discontinuous_clk = "yes";
+								dpcm_enable = "false";
+								cil_settletime = "0";
+
+								active_w = "2016";
+								active_h = "1520";
+								mode_type = "bayer";
+								pixel_phase = "rggb";
+								csi_pixel_bit_depth = "10";
+								readout_orientation = "0";
+								line_length = "2243";
+								inherent_gain = "1";
+								mclk_multiplier = "7.4";
+								pix_clk_hz = "177600000";
+
+								gain_factor = "16";
+								framerate_factor = "1000000";
+								exposure_factor = "1000000";
+								min_gain_val = "16";
+								max_gain_val = "356";
+								step_gain_val = "1";
+								default_gain = "16";
+								min_hdr_ratio = "1";
+								max_hdr_ratio = "1";
+								min_framerate = "2000000";
+								max_framerate = "30000000";
+								step_framerate = "1";
+								default_framerate = "30000000";
+								min_exp_time = "102";
+								max_exp_time = "500000";
+								step_exp_time = "1";
+								default_exp_time = "16666";
+
+								embedded_metadata_height = "2";
+							};
+
+							ports {
+								#address-cells = <1>;
+								#size-cells = <0>;
+
+								port@0 {
+									reg = <0>;
+									imx500_out0: endpoint {
+										port-index = <1>;
+										bus-width = <2>;
+										remote-endpoint =
+											<&imx500_csi_in0>;
+									};
+								};
+							};
+						};
+					};
+				};
+
+				gpio@2200000 {
+					camera-control-output-low {
+						gpio-hog;
+						output-low;
+						gpios = <0x3b 0>;
+						label = "cam0-rst";
+					};
+				};
+			};
+		};
+	};
+};

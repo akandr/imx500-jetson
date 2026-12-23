@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+#
+# Installer for the IMX500 driver on a Jetson Orin Nano/NX devkit with
+# JetPack 7. Run on the board, camera in CAM0, then reboot.
+#
+#   sudo ./install.sh
+#   sudo ./install.sh --uninstall
+#
+# Builds the module, merges the overlay onto a copy of the booted device
+# tree and points the default extlinux entry at that copy. The stock tree
+# and a backup of extlinux.conf stay in place.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+[ "$(id -u)" = 0 ] || { echo "ERROR: run with sudo" >&2; exit 1; }
+
+UNINSTALL=""
+for arg in "$@"; do
+	case "$arg" in
+	--uninstall)	UNINSTALL=1 ;;
+	*)		echo "usage: $0 [--uninstall]" >&2; exit 2 ;;
+	esac
+done
+
+echo "== detect board =="
+model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || true)
+compat=$(tr -d '\0' < /proc/device-tree/compatible 2>/dev/null || true)
+echo "board: $model"
+
+EXT=/boot/extlinux/extlinux.conf
+OV=/boot/kernel-imx500-merged.dtb
+PRISTINE=/boot/kernel-imx500-base.dtb
+BASE_SRC=/boot/kernel-imx500-base.src
+[ -r "$EXT" ] || { echo "ERROR: $EXT not found; this installer selects the DTB through it" >&2; exit 1; }
+# Only the entry DEFAULT names is read and edited. Without DEFAULT that is
+# the first LABEL.
+LABEL=$(awk '$1 == "DEFAULT" { print $2; exit }' "$EXT")
+entry_awk='
+	function indent(s) { match(s, /^[ \t]*/); return substr(s, 1, RLENGTH) }
+	function pick(line,   lbl) {
+		lbl = line; sub(/^[ \t]*LABEL[ \t]+/, "", lbl); sub(/[ \t].*$/, "", lbl)
+		if (want != "") return (lbl == want)
+		if (seen) return 0
+		seen = 1; return 1
+	}'
+BOOT_DTB=$(awk -v want="$LABEL" -v ov="$OV" "$entry_awk"'
+	{
+		if ($0 ~ /^[ \t]*LABEL[ \t]/) inblk = pick($0)
+		if (inblk && $0 ~ /^[ \t]*FDT[ \t]/) {
+			p = $0; sub(/^[ \t]*FDT[ \t]+/, "", p); sub(/[ \t]+$/, "", p)
+			if (p != ov) { print p; exit }
+		}
+	}' "$EXT")
+
+case "$compat" in
+	*p3767*)
+		BOARD=orin
+		DTS=dt/orin/tegra234-p3767-imx500-overlay.dts
+		# Without an FDT line the board boots the tree UEFI hands over.
+		BASE=${BOOT_DTB:-/sys/firmware/fdt}
+		grep -q "R39" /etc/nv_tegra_release || { echo "ERROR: JetPack 7 (L4T r39) expected on Orin" >&2; exit 1; }
+		;;
+	*)
+		echo "ERROR: unsupported board (compatible: $compat)" >&2; exit 1 ;;
+esac
+echo "board type: $BOARD"
+
+KVER=$(uname -r)
+
+if [ -n "$UNINSTALL" ]; then
+	echo "== uninstall =="
+	if [ -e "$EXT.orig" ]; then
+		cp "$EXT.orig" "$EXT"
+		echo "restored $EXT from the backup taken at install"
+	else
+		echo "no $EXT.orig backup: leaving $EXT alone"
+		echo "  check its FDT line by hand if it names $OV"
+	fi
+	rm -f "/lib/modules/$KVER/updates/imx500.ko" "$OV" "$PRISTINE" "$BASE_SRC"
+	depmod -a "$KVER"
+	rmmod imx500 2>/dev/null || true
+	echo "removed the module and the files under /boot"
+	echo
+	echo "Uninstalled. Reboot to go back to the stock device tree."
+	exit 0
+fi
+
+APT_UPDATED=""
+apt_install() {
+	[ -n "$APT_UPDATED" ] || { apt-get update || true; APT_UPDATED=1; }
+	apt-get install -y "$@"
+}
+command -v dtc >/dev/null || apt_install device-tree-compiler
+command -v fdtoverlay >/dev/null || { echo "ERROR: fdtoverlay missing (device-tree-compiler too old)" >&2; exit 1; }
+if [ ! -e "/lib/modules/$KVER/build" ] && ! ls -d /usr/src/linux-headers-"$KVER"-ubuntu*_aarch64 >/dev/null 2>&1; then
+	apt_install nvidia-l4t-kernel-headers
+fi
+if [ "$BOARD" = orin ] && [ ! -d /usr/src/nvidia/nvidia-public ]; then
+	apt_install nvidia-l4t-kernel-oot-headers
+	[ -d /usr/src/nvidia/nvidia-public ] || { echo "ERROR: /usr/src/nvidia/nvidia-public missing (nvidia-l4t-kernel-oot-headers)" >&2; exit 1; }
+fi
+
+echo "== build kernel module =="
+make -C driver
+
+echo "== build & install device tree =="
+
+if [ -r "$BASE_SRC" ]; then
+	recorded=$(cat "$BASE_SRC")
+	[ -e "$recorded" ] && BASE=$recorded
+fi
+# Never merge onto a tree that already carries the overlay. A stock live
+# tree is saved as a snapshot, and later installs merge onto the snapshot.
+MARK="sony,imx500"
+snapshot=1
+if [ -n "$BASE" ] && [ -e "$BASE" ] && [ "$BASE" != /sys/firmware/fdt ]; then
+	:
+elif [ "$BASE" = /sys/firmware/fdt ] && ! grep -aqF "$MARK" "$BASE"; then
+	echo "the running device tree is stock, saving a new snapshot of it"
+elif [ -e "$PRISTINE" ]; then
+	echo "using the snapshot saved by an earlier install"
+	BASE=$PRISTINE
+	snapshot=""
+fi
+[ -n "$BASE" ] && [ -e "$BASE" ] || { echo "ERROR: base DTB not found" >&2; exit 1; }
+if grep -aqF "$MARK" "$BASE"; then
+	echo "ERROR: $BASE already carries the IMX500 overlay" >&2
+	echo "  run sudo ./install.sh --uninstall, reboot, then install again" >&2
+	exit 1
+fi
+if [ -n "$snapshot" ]; then
+	cp "$BASE" "$PRISTINE"
+	[ "$BASE" = /sys/firmware/fdt ] || printf '%s\n' "$BASE" > "$BASE_SRC"
+fi
+DTBO=$(mktemp --suffix=.dtbo)
+trap 'rm -f "$DTBO"' EXIT
+# dtc warns about the graph of an overlay fragment. This is expected.
+dtc -@ -I dts -O dtb -o "$DTBO" "$DTS"
+fdtoverlay -i "$BASE" -o "$OV" "$DTBO"
+
+echo "== install kernel module =="
+make -C driver install
+
+echo "== select the merged device tree =="
+# Back up extlinux.conf unless its default entry already names the merged
+# tree.
+named=$(awk -v want="$LABEL" -v ov="$OV" "$entry_awk"'
+	{
+		if ($0 ~ /^[ \t]*LABEL[ \t]/) inblk = pick($0)
+		if (inblk && $0 ~ /^[ \t]*FDT[ \t]/) {
+			p = $0; sub(/^[ \t]*FDT[ \t]+/, "", p); sub(/[ \t]+$/, "", p)
+			if (p == ov) { print 1; exit }
+		}
+	}' "$EXT")
+[ -n "$named" ] || cp "$EXT" "$EXT.orig"
+# Leave exactly one FDT line in the default entry.
+awk -v ov="$OV" -v want="$LABEL" "$entry_awk"'
+	function flush(   k) {
+		if (!n) return
+		for (k = 1; k <= n; k++) {
+			print buf[k]
+			if (k == at) { print pad "FDT " ov; done = 1 }
+		}
+		n = 0; at = 0
+	}
+	{
+		line = $0
+		if (line ~ /^[ \t]*LABEL[ \t]/) {
+			flush()
+			inblk = pick(line)
+			if (!inblk) { print line; next }
+			buf[++n] = line; next
+		}
+		if (!inblk) { print line; next }
+		if (line ~ /^[ \t]*FDT[ \t]/) next
+		buf[++n] = line
+		if (line ~ /^[ \t]*INITRD[ \t]/) { at = n; pad = indent(line) }
+		else if (!at && line ~ /^[ \t]*LINUX[ \t]/) { at = n; pad = indent(line) }
+	}
+	END { flush(); exit(done ? 0 : 1) }
+' "$EXT" > "$EXT.new" || { rm -f "$EXT.new"; echo "ERROR: boot entry ${LABEL:-(first)} in $EXT has no LINUX or INITRD line to attach $OV to" >&2; exit 1; }
+cat "$EXT.new" > "$EXT"
+rm -f "$EXT.new"
+grep -qF "$OV" "$EXT" || { echo "ERROR: could not add FDT entry to $EXT" >&2; exit 1; }
+
+echo
+echo "Installed ($BOARD). Reboot, then test with:"
+echo "  v4l2-ctl -d /dev/video0 --set-fmt-video=width=2016,height=1520,pixelformat=RG10 \\"
+echo "    --stream-mmap --stream-count=30"
+echo "To uninstall:"
+echo "  sudo ./install.sh --uninstall && sudo reboot"

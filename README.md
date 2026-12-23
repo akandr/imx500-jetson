@@ -1,0 +1,114 @@
+# imx500-jetson
+
+Linux driver for the Sony IMX500 (Raspberry Pi AI Camera) on NVIDIA Jetson.
+
+The driver registers the sensor with NVIDIA's tegracam framework and
+delivers RAW10 Bayer frames through V4L2. The sensor runs in its
+image-only mode and needs no firmware files. Running a neural network in
+the sensor is not supported.
+
+## Status
+
+Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768) with JetPack 7.2
+(L4T r39.2.1, kernel 6.8.12), camera in CAM0.
+
+| Mode | Size | Frame rate |
+|---|---|---|
+| 0 | 4032x3040 | 10 fps |
+| 1 | 2016x1520, 2x2 binned | 30 fps |
+
+Other Jetson boards are not supported yet.
+
+## Install
+
+Connect the camera to CAM0 with a 22-pin, 0.5 mm pitch camera ribbon.
+On the board:
+
+```
+git clone https://github.com/akandr/imx500-jetson
+cd imx500-jetson
+sudo ./install.sh
+sudo reboot
+```
+
+The installer builds the module, merges the device-tree overlay onto a
+copy of the tree the board boots, and points the default entry of
+`/boot/extlinux/extlinux.conf` at that copy. The previous `extlinux.conf`
+is kept as `extlinux.conf.orig`.
+
+To remove the driver:
+
+```
+sudo ./install.sh --uninstall
+sudo reboot
+```
+
+## Capture
+
+The frame size selects the mode.
+
+```
+v4l2-ctl -d /dev/video0 --set-ctrl=exposure=33000,gain=64
+v4l2-ctl -d /dev/video0 \
+    --set-fmt-video=width=2016,height=1520,pixelformat=RG10 \
+    --stream-mmap --stream-count=30 --stream-to=frames.raw
+```
+
+Samples are little-endian 16-bit words with the 10 data bits at the top.
+The Bayer order is RGGB. `tools/raw2png.py` converts a frame to a PNG
+preview:
+
+```
+tools/raw2png.py frames.raw 2016 1520 frame.png
+```
+
+| Control | Unit | Range |
+|---|---|---|
+| `exposure` | microseconds | up to 500000 |
+| `gain` | 1/16 | 16 to 356 (1x to 22x analogue) |
+| `frame_rate` | 1/1000000 fps | 1 to 10 fps in mode 0, 2 to 30 fps in mode 1 |
+
+A stream starts at the default frame rate of its mode. A frame rate set
+before the stream starts is applied only with `override_enable=1`. The
+exposure is limited to the frame period and follows it when the frame
+rate changes.
+
+## Notes
+
+The camera module carries an RP2040 on the sensor's I2C bus, at address
+0x40. It controls the sensor's reset and clock enable. The driver sends
+the GPIO commands to the RP2040 itself, so no separate bridge driver is
+needed.
+
+Both modes are cropped from the sensor's native 4056 and 2028 pixel
+widths to a multiple of 32. At the native widths the Tegra VI drops the
+end of some lines.
+
+## Limitations
+
+- Image capture only. Loading firmware and a network into the sensor and
+  receiving its output tensors are not implemented.
+- Raw V4L2 capture only. Argus and the ISP are untested.
+- One camera, in CAM0.
+- No flip or mirror control.
+
+## Origin and license
+
+GPL-2.0, see [LICENSE](LICENSE).
+
+Copyright (C) 2026 Artur Andrzejczak.
+
+The driver is new code for the tegracam framework. It builds on the
+following work:
+
+- Register sequences, timing constants and the sensor start-up order come
+  from the IMX500 driver in the Raspberry Pi kernel,
+  [`drivers/media/i2c/imx500.c`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/media/i2c/imx500.c),
+  Copyright (C) 2024 Raspberry Pi Ltd, GPL-2.0.
+- The RP2040 command format comes from
+  [`drivers/spi/spi-rp2040-gpio-bridge.c`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/spi/spi-rp2040-gpio-bridge.c)
+  in the same tree, Copyright (C) 2023, 2024 Raspberry Pi Ltd, GPL-2.0+.
+- The tegracam glue follows NVIDIA's `imx219.c` sensor driver, and the
+  device-tree overlay follows NVIDIA's
+  `tegra234-p3767-camera-p3768-imx219-A` overlay. Both are from Jetson
+  Linux, Copyright NVIDIA Corporation, GPL-2.0.
