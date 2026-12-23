@@ -6,10 +6,12 @@
 #
 #   sudo tests/capture-check.sh [/dev/videoN]
 #
-# For each mode it checks the frame rate, then switches the sensor to its
-# solid-colour test pattern over I2C and checks that every pixel of a frame
-# arrives with the programmed value at the Bayer position the format names.
-# It fails on any VI error in the kernel log.
+# For each mode it measures the frame period at the default, the highest
+# and the lowest frame rate and checks that no frame is missing. At the
+# highest rate it switches the sensor to its solid-colour test pattern over
+# I2C and checks that every pixel of a frame arrives with the programmed
+# value at the Bayer position the format names. It reads the sensor
+# temperature and fails on any VI error in the kernel log.
 #
 # Needs v4l2-ctl, i2ctransfer and python3 with numpy.
 set -uo pipefail
@@ -23,42 +25,42 @@ done
 node=$(ls -d /sys/bus/i2c/drivers/imx500/*-001a 2>/dev/null | head -1)
 [ -n "$node" ] || { echo "ERROR: imx500 driver not bound" >&2; exit 2; }
 BUS=$(basename "$node" | cut -d- -f1)
+HWMON=$(grep -lx imx500 /sys/class/hwmon/hwmon*/name 2>/dev/null | head -1)
+
+# The test leaves the frame rate control at its default.
+restore() {
+	local def
+
+	def=$(v4l2-ctl -d "$DEV" -l | sed -n 's/.*frame_rate.* default=\([0-9]*\).*/\1/p')
+	v4l2-ctl -d "$DEV" --set-ctrl=override_enable=0${def:+,frame_rate=$def}
+	rm -rf "$TMP"
+}
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+trap restore EXIT
 FAIL=0
 
-vi_errors() { dmesg | grep -cE 'corr_err|timed out'; }
 reg() { i2ctransfer -f -y "$BUS" "$@"; }
 fail() { echo "FAIL: $*"; FAIL=1; }
 
-# check_mode <width> <height> <fps>
-check_mode() {
-	local w=$1 h=$2 fps=$3 fmt="width=$1,height=$2" out got fourcc
+# Frame rate from the capture timestamps, and the count of missing frames.
+cat > "$TMP/rate.py" <<'PY'
+import re
+import statistics
+import sys
 
-	out=$(timeout 60 v4l2-ctl -d "$DEV" --set-fmt-video="$fmt" \
-		--stream-mmap --stream-count=$((fps * 4)) 2>&1)
-	got=$(grep -o '[0-9.]* fps' <<<"$out" | tail -1 | cut -d' ' -f1)
-	if python3 -c "import sys; sys.exit(abs(float('${got:-0}') / $fps - 1) > 0.02)"; then
-		echo "ok:   ${w}x${h} at $got fps"
-	else
-		fail "${w}x${h}: ${got:-no} fps, expected $fps"
-	fi
+text = sys.stdin.read()
+seq = [int(x) for x in re.findall(r"seq:\s*(\d+)", text)]
+ts = [float(x) for x in re.findall(r"ts:\s*([0-9.]+)", text)]
+if len(ts) < 3:
+    sys.exit("no frames")
+period = statistics.median(b - a for a, b in zip(ts, ts[1:]))
+missing = sum(b - a - 1 for a, b in zip(seq, seq[1:]))
+print(f"{1 / period:.3f} {missing}")
+PY
 
-	# 12-bit values, one for each colour of the Bayer cell
-	fourcc=$(v4l2-ctl -d "$DEV" --get-fmt-video | sed -n "s/.*Pixel Format *: '\(....\)'.*/\1/p")
-	timeout 60 v4l2-ctl -d "$DEV" --set-fmt-video="$fmt" --stream-mmap \
-		--stream-skip=$((fps * 3)) --stream-count=1 \
-		--stream-to="$TMP/frame.raw" >/dev/null 2>&1 &
-	sleep 1
-	reg w4@0x1a 0x06 0x02 0x03 0xfc		# red
-	reg w4@0x1a 0x06 0x04 0x02 0xfc		# green in the red row
-	reg w4@0x1a 0x06 0x06 0x01 0xfc		# blue
-	reg w4@0x1a 0x06 0x08 0x00 0xfc		# green in the blue row
-	reg w3@0x1a 0x06 0x01 0x01
-	wait
-
-	if python3 - "$TMP/frame.raw" "$w" "$h" "$fourcc" <<'PY'
+# Every pixel of a frame of the solid-colour pattern.
+cat > "$TMP/pattern.py" <<'PY'
 import sys
 import numpy as np
 
@@ -75,21 +77,88 @@ for colour, (y, x) in zip(order, ((0, 0), (0, 1), (1, 0), (1, 1))):
         sys.exit(f"position ({y},{x}): {plane.min()} to {plane.max()}, "
                  f"expected {value[colour]}")
 PY
-	then
+
+# The control ranges follow the mode, so the format is set first.
+# set_rate <width> <height> <frame rate in 1/1000000 fps, or "default">
+set_rate() {
+	v4l2-ctl -d "$DEV" --set-fmt-video="width=$1,height=$2"
+	if [ "$3" = default ]; then
+		v4l2-ctl -d "$DEV" --set-ctrl=override_enable=0
+	else
+		v4l2-ctl -d "$DEV" --set-ctrl=override_enable=1,frame_rate="$3"
+	fi
+}
+
+# check_rate <width> <height> <frame rate or "default"> <fps expected> <frames>
+check_rate() {
+	local w=$1 h=$2 fps=$4 got missing
+
+	set_rate "$w" "$h" "$3"
+	read -r got missing < <(timeout 60 v4l2-ctl -d "$DEV" --stream-mmap \
+		--stream-count="$5" --verbose 2>&1 | python3 "$TMP/rate.py")
+	if [ -z "${got:-}" ]; then
+		fail "${w}x${h} at $fps fps: no frames"
+	elif ! python3 -c "import sys; sys.exit(abs($got / $fps - 1) > 0.02)"; then
+		fail "${w}x${h}: $got fps, expected $fps"
+	elif [ "$missing" != 0 ]; then
+		fail "${w}x${h} at $got fps: $missing frames missing"
+	else
+		echo "ok:   ${w}x${h} at $got fps"
+	fi
+}
+
+# check_pattern <width> <height> <frame rate> <frames to skip>
+check_pattern() {
+	local w=$1 h=$2 fourcc temp
+
+	set_rate "$w" "$h" "$3"
+	fourcc=$(v4l2-ctl -d "$DEV" --get-fmt-video | sed -n "s/.*Pixel Format *: '\(....\)'.*/\1/p")
+	timeout 60 v4l2-ctl -d "$DEV" --stream-mmap --stream-skip="$4" \
+		--stream-count=1 --stream-to="$TMP/frame.raw" >/dev/null 2>&1 &
+	sleep 1
+	# 12-bit values, one for each colour of the Bayer cell
+	reg w4@0x1a 0x06 0x02 0x03 0xfc		# red
+	reg w4@0x1a 0x06 0x04 0x02 0xfc		# green in the red row
+	reg w4@0x1a 0x06 0x06 0x01 0xfc		# blue
+	reg w4@0x1a 0x06 0x08 0x00 0xfc		# green in the blue row
+	reg w3@0x1a 0x06 0x01 0x01
+	temp=$(cat "${HWMON%name}temp1_input" 2>/dev/null)
+	wait
+
+	if python3 "$TMP/pattern.py" "$TMP/frame.raw" "$w" "$h" "$fourcc"; then
 		echo "ok:   ${w}x${h} test pattern exact, $fourcc"
 	else
 		fail "${w}x${h}: test pattern mismatch"
 	fi
+	if [ -n "$temp" ] && [ "$temp" -ge -20000 ] && [ "$temp" -le 80000 ]; then
+		echo "ok:   sensor at $((temp / 1000)) C"
+	else
+		fail "no temperature reading during the stream"
+	fi
 }
 
-# Argus leaves both set. They stop the VI and pin the frame rate.
-v4l2-ctl -d "$DEV" --set-ctrl=bypass_mode=0,override_enable=0
+# A marker in the kernel log. Counting lines of the whole log goes wrong
+# once the log wraps.
+MARK="imx500 capture-check $$"
+echo "$MARK" > /dev/kmsg
+v4l2-ctl -d "$DEV" --set-ctrl=bypass_mode=0
 
-before=$(vi_errors)
-check_mode 4032 3040 10
-check_mode 2016 1520 30
-after=$(vi_errors)
-[ "$after" = "$before" ] || fail "$((after - before)) VI errors in the kernel log"
+check_rate    4032 3040 default  10   40
+check_rate    4032 3040 13400000 13.4 54
+check_pattern 4032 3040 13400000 40
+check_rate    4032 3040 500000   0.5  4
+check_rate    2016 1520 default  30   120
+check_rate    2016 1520 50000000 50   200
+check_pattern 2016 1520 50000000 150
+check_rate    2016 1520 500000   0.5  4
+
+log=$(dmesg | sed -n "/$MARK/,\$p")
+if [ -z "$log" ]; then
+	fail "the kernel log wrapped during the test"
+else
+	errors=$(grep -cE 'corr_err|timed out' <<<"$log")
+	[ "$errors" = 0 ] || fail "$errors VI errors in the kernel log"
+fi
 
 [ $FAIL = 0 ] && echo "PASS" || echo "FAILED"
 exit $FAIL
