@@ -223,6 +223,8 @@ GPL-2.0, see [LICENSE](LICENSE).
 
 Copyright (C) 2026 Artur Andrzejczak.
 
+Development was assisted with Claude.
+
 The driver is new code for the tegracam framework. It builds on the
 following work:
 
