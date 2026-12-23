@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
 #
 # Installer for the IMX500 driver on a Jetson Orin Nano/NX devkit with
-# JetPack 7. Run on the board, camera in CAM0, then reboot.
+# JetPack 6 or 7. Run on the board, camera in CAM0, then reboot.
 #
 #   sudo ./install.sh
 #   sudo ./install.sh --uninstall
@@ -58,9 +58,18 @@ case "$compat" in
 	*p3767*)
 		BOARD=orin
 		DTS=dt/orin/tegra234-p3767-imx500-overlay.dts
-		# Without an FDT line the board boots the tree UEFI hands over.
-		BASE=${BOOT_DTB:-/sys/firmware/fdt}
-		grep -q "R39" /etc/nv_tegra_release || { echo "ERROR: JetPack 7 (L4T r39) expected on Orin" >&2; exit 1; }
+		# Without an FDT line the board boots the tree it was flashed
+		# with. Flashing leaves a copy in /boot/dtb. Boards set up another
+		# way fall back to the running tree.
+		flashed=(/boot/dtb/kernel_*.dtb)
+		if [ -n "$BOOT_DTB" ]; then
+			BASE=$BOOT_DTB
+		elif [ ${#flashed[@]} -eq 1 ] && [ -e "${flashed[0]}" ]; then
+			BASE=${flashed[0]}
+		else
+			BASE=/sys/firmware/fdt
+		fi
+		grep -qE "^# R(36|39) " /etc/nv_tegra_release || { echo "ERROR: JetPack 6 or 7 (L4T r36 or r39) expected" >&2; exit 1; }
 		;;
 	*)
 		echo "ERROR: unsupported board (compatible: $compat)" >&2; exit 1 ;;
@@ -97,10 +106,13 @@ command -v fdtoverlay >/dev/null || { echo "ERROR: fdtoverlay missing (device-tr
 if [ ! -e "/lib/modules/$KVER/build" ] && ! ls -d /usr/src/linux-headers-"$KVER"-ubuntu*_aarch64 >/dev/null 2>&1; then
 	apt_install nvidia-l4t-kernel-headers
 fi
-if [ "$BOARD" = orin ] && [ ! -d /usr/src/nvidia/nvidia-public ]; then
+# tegracam headers: nvidia-public on JetPack 7, nvidia-oot on JetPack 6
+oot_headers() { [ -d /usr/src/nvidia/nvidia-public ] || [ -d /usr/src/nvidia/nvidia-oot ]; }
+if ! oot_headers; then
 	apt_install nvidia-l4t-kernel-oot-headers
-	[ -d /usr/src/nvidia/nvidia-public ] || { echo "ERROR: /usr/src/nvidia/nvidia-public missing (nvidia-l4t-kernel-oot-headers)" >&2; exit 1; }
+	oot_headers || { echo "ERROR: no tegracam headers under /usr/src/nvidia (nvidia-l4t-kernel-oot-headers)" >&2; exit 1; }
 fi
+command -v v4l2-ctl >/dev/null || apt_install v4l-utils
 
 echo "== build kernel module =="
 make -C driver
