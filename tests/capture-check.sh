@@ -15,6 +15,9 @@
 # GStreamer source is installed it also counts the frames Argus delivers in
 # each mode. --raw-only skips that part.
 #
+# With the tensors overlay the frame rate stops at the default, and the
+# test also counts the frames with valid output tensors.
+#
 # Needs v4l2-ctl, i2ctransfer and python3 with numpy.
 set -uo pipefail
 
@@ -30,6 +33,21 @@ node=$(ls -d /sys/bus/i2c/drivers/imx500/*-001a 2>/dev/null | head -1)
 [ -n "$node" ] || { echo "ERROR: imx500 driver not bound" >&2; exit 2; }
 BUS=$(basename "$node" | cut -d- -f1)
 HWMON=$(grep -lx imx500 /sys/class/hwmon/hwmon*/name 2>/dev/null | head -1)
+TOOLS=$(dirname "$(readlink -f "$0")")/../tools
+
+height() {
+	v4l2-ctl -d "$DEV" --list-formats-ext |
+		sed -n "s/.*Discrete $1x\([0-9]*\).*/\1/p" | head -1
+}
+H0=$(height 4032)
+H1=$(height 2016)
+[ -n "$H0" ] && [ -n "$H1" ] || { echo "ERROR: $DEV lists no IMX500 modes" >&2; exit 2; }
+TENSORS=""
+if [ "$H0" != 3040 ]; then
+	TENSORS=$(cat "$node/network" 2>/dev/null)
+	[ -n "$TENSORS" ] || { echo "ERROR: no network is loaded, see the kernel log" >&2; exit 2; }
+	echo "network $TENSORS"
+fi
 
 # The test leaves the frame rate control at its default. Argus leaves
 # bypass_mode and override_enable set, and a raw capture then gets no frames.
@@ -75,7 +93,8 @@ order = {"RG10": "RgGB", "GR10": "gRBG", "GB10": "GBRg", "BG10": "BGgR"}[fourcc]
 a = np.fromfile(path, dtype="<u2")
 if a.size != w * h:
     sys.exit(f"frame holds {a.size} samples, expected {w * h}")
-a = a.reshape(h, w) >> 6
+# tensor lines follow the image
+a = a.reshape(h, w)[:{4032: 3040, 2016: 1520}[w]] >> 6
 for colour, (y, x) in zip(order, ((0, 0), (0, 1), (1, 0), (1, 1))):
     plane = a[y::2, x::2]
     if plane.min() != value[colour] or plane.max() != value[colour]:
@@ -142,6 +161,24 @@ check_pattern() {
 	fi
 }
 
+# check_tensors <width> <height> <frames>
+check_tensors() {
+	local w=$1 h=$2 valid
+
+	set_rate "$w" "$h" default
+	timeout 60 v4l2-ctl -d "$DEV" --stream-mmap --stream-count="$3" \
+		--stream-to="$TMP/frames.raw" >/dev/null 2>&1
+	valid=$(python3 "$TOOLS/tensors.py" "$TMP/frames.raw" "$w" "$h" --all 2>/dev/null |
+		grep -c 'output valid')
+	rm -f "$TMP/frames.raw"
+	# A network that runs longer than a frame fills every second frame.
+	if [ "$valid" -ge $(($3 / 2 - 1)) ]; then
+		echo "ok:   ${w}x${h} output tensors valid in $valid of $3 frames"
+	else
+		fail "${w}x${h}: output tensors valid in $valid of $3 frames"
+	fi
+}
+
 # The buffers that reach the sink are counted. gst-launch exits with 0 when
 # Argus finds no camera.
 # check_argus <mode> <width> <height> <fps>
@@ -166,19 +203,29 @@ MARK="imx500 capture-check $$"
 echo "$MARK" > /dev/kmsg
 v4l2-ctl -d "$DEV" --set-ctrl=bypass_mode=0
 
-check_rate    4032 3040 default  10   40
-check_rate    4032 3040 13400000 13.4 54
-check_pattern 4032 3040 13400000 40
-check_rate    4032 3040 500000   0.5  4
-check_rate    2016 1520 default  30   120
-check_rate    2016 1520 50000000 50   200
-check_pattern 2016 1520 50000000 150
-check_rate    2016 1520 500000   0.5  4
+check_rate    4032 "$H0" default  10   40
+if [ -z "$TENSORS" ]; then
+	check_rate    4032 "$H0" 13400000 13.4 54
+	check_pattern 4032 "$H0" 13400000 40
+else
+	check_pattern 4032 "$H0" default 30
+	check_tensors 4032 "$H0" 6
+fi
+check_rate    4032 "$H0" 500000   0.5  4
+check_rate    2016 "$H1" default  30   120
+if [ -z "$TENSORS" ]; then
+	check_rate    2016 "$H1" 50000000 50   200
+	check_pattern 2016 "$H1" 50000000 150
+else
+	check_pattern 2016 "$H1" default 100
+	check_tensors 2016 "$H1" 20
+fi
+check_rate    2016 "$H1" 500000   0.5  4
 
 if [ -z "$RAW_ONLY" ] && gst-inspect-1.0 nvarguscamerasrc >/dev/null 2>&1; then
-	check_argus 0 4032 3040 10
-	check_argus 1 2016 1520 30
-	check_argus 1 2016 1520 50
+	check_argus 0 4032 "$H0" 10
+	check_argus 1 2016 "$H1" 30
+	[ -n "$TENSORS" ] || check_argus 1 2016 "$H1" 50
 fi
 
 log=$(dmesg | sed -n "/$MARK/,\$p")
