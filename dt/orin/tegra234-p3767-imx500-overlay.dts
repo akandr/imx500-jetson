@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: GPL-2.0
  *
  * Sony IMX500 (Raspberry Pi AI Camera) in CAM0 of the Jetson Orin Nano /
- * Orin NX Developer Kit (P3767 + P3768), JetPack 7.
+ * Orin NX Developer Kit (P3767 + P3768), JetPack 6 and 7.
  *
  * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
  *
@@ -59,7 +59,13 @@
 
 				modules {
 					module0 {
-						badge = "jakku_front_IMX500";
+						/*
+						 * RBPCV3 is the IMX477 module. Its
+						 * name makes Argus on JetPack 6 use
+						 * the IMX477 tuning. The IMX500 has
+						 * the same resolution and pixel size.
+						 */
+						badge = "jakku_front_RBPCV3";
 						position = "front";
 						orientation = "1";
 
