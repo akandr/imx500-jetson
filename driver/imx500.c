@@ -48,9 +48,15 @@
  */
 #define IMX500_PIXEL_RATE		744000000ULL
 #define IMX500_FRAME_LENGTH_MAX		0xffdc
-#define IMX500_VBLANK_MIN		1117
 #define IMX500_EXPOSURE_MIN		8
 #define IMX500_EXPOSURE_OFFSET		22	/* lines below frame length */
+/*
+ * The Raspberry Pi driver keeps at least 1117 lines of vertical blanking
+ * and gives no reason. Image-only mode works with less. On the Orin Nano
+ * every frame of both modes arrived intact with 40 lines. With 28 lines of
+ * the binned mode, 0.35 ms, the Tegra VI rejected every frame.
+ */
+#define IMX500_VBLANK_MIN		60
 #define IMX500_ANA_GAIN_MAX		978
 
 static const struct imx500_timing {

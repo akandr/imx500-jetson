@@ -174,7 +174,7 @@
 								min_hdr_ratio = "1";
 								max_hdr_ratio = "1";
 								min_framerate = "1000000";
-								max_framerate = "10000000";
+								max_framerate = "13400000";
 								step_framerate = "1";
 								default_framerate = "10000000";
 								min_exp_time = "193";
@@ -215,7 +215,7 @@
 								min_hdr_ratio = "1";
 								max_hdr_ratio = "1";
 								min_framerate = "2000000";
-								max_framerate = "30000000";
+								max_framerate = "50000000";
 								step_framerate = "1";
 								default_framerate = "30000000";
 								min_exp_time = "102";

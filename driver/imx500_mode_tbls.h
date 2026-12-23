@@ -562,13 +562,13 @@ static const struct reg_8 *imx500_mode_table[] = {
 	[IMX500_MODE_2016x1520] = imx500_mode_2016x1520,
 };
 
-static const int imx500_10fps[] = { 10 };
-static const int imx500_30fps[] = { 30 };
+static const int imx500_full_fps[] = { 10, 13 };
+static const int imx500_binned_fps[] = { 30, 50 };
 
 /* Same order as the device-tree modeX nodes. */
 static const struct camera_common_frmfmt imx500_frmfmt[] = {
-	{ { 4032, 3040 }, imx500_10fps, 1, 0, IMX500_MODE_4032x3040 },
-	{ { 2016, 1520 }, imx500_30fps, 1, 0, IMX500_MODE_2016x1520 },
+	{ { 4032, 3040 }, imx500_full_fps, 2, 0, IMX500_MODE_4032x3040 },
+	{ { 2016, 1520 }, imx500_binned_fps, 2, 0, IMX500_MODE_2016x1520 },
 };
 
 #endif /* __IMX500_MODE_TBLS_H__ */
