@@ -19,6 +19,10 @@ Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768) with JetPack 7.2
 
 Other Jetson boards are not supported yet.
 
+![ColorChecker frame](docs/colorchecker.jpg)
+
+A 4032x3040 frame converted with `tools/raw2png.py`.
+
 ## Install
 
 Connect the camera to CAM0 with a 22-pin, 0.5 mm pitch camera ribbon.
@@ -56,7 +60,8 @@ v4l2-ctl -d /dev/video0 \
 
 Samples are little-endian 16-bit words with the 10 data bits at the top.
 The Bayer order is RGGB. `tools/raw2png.py` converts a frame to a PNG
-preview:
+preview at half resolution, with a grey-world white balance and no colour
+matrix:
 
 ```
 tools/raw2png.py frames.raw 2016 1520 frame.png
@@ -73,6 +78,32 @@ before the stream starts is applied only with `override_enable=1`. The
 exposure is limited to the frame period and follows it when the frame
 rate changes.
 
+## Orientation
+
+The sensor node in `dt/orin/tegra234-p3767-imx500-overlay.dts` takes two
+optional properties, `horizontal-mirror` and `vertical-flip`. Each changes
+the Bayer order, so `pixel_phase` of both modes has to follow:
+
+| Properties | `pixel_phase` |
+|---|---|
+| none | `rggb` |
+| `horizontal-mirror` | `grbg` |
+| `vertical-flip` | `gbrg` |
+| both | `bggr` |
+
+The driver does not probe when the two disagree. Run the installer again
+after editing the overlay.
+
+## Test
+
+```
+sudo tests/capture-check.sh
+```
+
+The script checks the frame rate of both modes. It then compares a frame
+of the sensor's solid-colour test pattern with the programmed values,
+pixel for pixel, and fails on any VI error in the kernel log.
+
 ## Notes
 
 The camera module carries an RP2040 on the sensor's I2C bus, at address
@@ -88,9 +119,10 @@ end of some lines.
 
 - Image capture only. Loading firmware and a network into the sensor and
   receiving its output tensors are not implemented.
-- Raw V4L2 capture only. Argus and the ISP are untested.
+- Raw V4L2 capture only. Argus does not start with this sensor. JetPack 7
+  needs an ISP tuning file for each sensor, and NVIDIA ships none for the
+  IMX500.
 - One camera, in CAM0.
-- No flip or mirror control.
 
 ## Origin and license
 
