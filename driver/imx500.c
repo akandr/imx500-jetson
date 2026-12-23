@@ -122,6 +122,7 @@ struct imx500 {
 	unsigned int			long_exp_shift;
 	s64				exposure;
 	bool				streaming;
+	bool				powered;
 	struct camera_common_data	*s_data;
 	struct tegracam_device		*tc_dev;
 };
@@ -408,13 +409,11 @@ static struct tegracam_ctrl_ops imx500_ctrl_ops = {
 };
 
 /*
- * The module stays powered from probe to remove. Power on and off toggle
+ * The module stays powered from probe to remove. Sensor on and off toggle
  * the sensor's clock and reset, and the sensor loses its registers.
  */
-static int imx500_power_on(struct camera_common_data *s_data)
+static int imx500_sensor_on(struct imx500 *priv)
 {
-	struct imx500 *priv = s_data->priv;
-	struct camera_common_power_rail *pw = s_data->power;
 	int err;
 
 	err = imx500_bridge_gpio(priv, RP2040_GPIO_CLK_EN, 0);
@@ -424,8 +423,31 @@ static int imx500_power_on(struct camera_common_data *s_data)
 		return err;
 
 	usleep_range(9000, 12000);
+	priv->powered = true;
 
-	pw->state = SWITCH_ON;
+	return 0;
+}
+
+static void imx500_sensor_off(struct imx500 *priv)
+{
+	imx500_bridge_gpio(priv, 0, RP2040_GPIO_RESET);
+	imx500_bridge_gpio(priv, 0, RP2040_GPIO_CLK_EN);
+	priv->powered = false;
+}
+
+/*
+ * No error is returned. After a failed power_on tegra-capture-vi keeps its
+ * buffers on the capture list and its power count raised. vb2 frees the
+ * buffers, the next stream writes to them, and power_on is not called
+ * again. set_mode turns the sensor on if needed and returns the error.
+ */
+static int imx500_power_on(struct camera_common_data *s_data)
+{
+	struct imx500 *priv = s_data->priv;
+
+	if (!priv->powered && imx500_sensor_on(priv))
+		dev_err(s_data->dev, "could not turn the sensor on\n");
+	s_data->power->state = SWITCH_ON;
 
 	return 0;
 }
@@ -433,16 +455,13 @@ static int imx500_power_on(struct camera_common_data *s_data)
 static int imx500_power_off(struct camera_common_data *s_data)
 {
 	struct imx500 *priv = s_data->priv;
-	struct camera_common_power_rail *pw = s_data->power;
 
-	imx500_bridge_gpio(priv, 0, RP2040_GPIO_RESET);
-	imx500_bridge_gpio(priv, 0, RP2040_GPIO_CLK_EN);
+	imx500_sensor_off(priv);
 	priv->streaming = false;
 	priv->frame_length = 0;
 	priv->long_exp_shift = 0;
 	priv->exposure = 0;
-
-	pw->state = SWITCH_OFF;
+	s_data->power->state = SWITCH_OFF;
 
 	return 0;
 }
@@ -539,10 +558,13 @@ static int imx500_set_mode(struct tegracam_device *tc_dev)
 {
 	struct imx500 *priv = tegracam_get_privdata(tc_dev);
 	struct camera_common_data *s_data = tc_dev->s_data;
-	int err;
+	int err = 0;
 
+	if (!priv->powered)
+		err = imx500_sensor_on(priv);
 	/* The temperature sensor is off until stream start. */
-	err = imx500_write_reg(s_data, IMX500_REG_TEMP_CTRL, 0);
+	if (!err)
+		err = imx500_write_reg(s_data, IMX500_REG_TEMP_CTRL, 0);
 	if (!err)
 		err = imx500_write_reg(s_data, IMX500_REG_IMAGE_ONLY_MODE, 1);
 	if (!err)
@@ -605,7 +627,7 @@ static int imx500_board_setup(struct imx500 *priv)
 	if (err)
 		return err;
 
-	err = imx500_power_on(s_data);
+	err = imx500_sensor_on(priv);
 	if (err)
 		return err;
 
