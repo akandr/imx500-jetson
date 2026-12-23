@@ -8,30 +8,30 @@
 #
 # For each mode it measures the frame period at the default, the highest
 # and the lowest frame rate and checks that no frame is missing. At the
-# highest rate it switches the sensor to its solid-colour test pattern over
-# I2C and checks that every pixel of a frame arrives with the programmed
-# value at the Bayer position the format names. It reads the sensor
-# temperature and fails on any VI error in the kernel log. Where the Argus
-# GStreamer source is installed it also counts the frames Argus delivers in
-# each mode. --raw-only skips that part.
+# highest rate it selects the solid-colour test pattern and checks that
+# every pixel of a frame arrives with the programmed value at the Bayer
+# position the format names. It then switches a running stream to the
+# colour bars, and a frame has to hold the same bars on every line. It
+# reads the sensor temperature and fails on any VI error in the kernel
+# log. Where the Argus GStreamer source is installed it also counts the
+# frames Argus delivers in each mode. --raw-only skips that part.
 #
 # With the tensors overlay the frame rate stops at the default, and the
 # test also counts the frames with valid output tensors.
 #
-# Needs v4l2-ctl, i2ctransfer and python3 with numpy.
+# Needs v4l2-ctl and python3 with numpy.
 set -uo pipefail
 
 RAW_ONLY=""
 [ "${1:-}" = --raw-only ] && { RAW_ONLY=1; shift; }
 DEV=${1:-/dev/video0}
 [ "$(id -u)" = 0 ] || { echo "ERROR: run with sudo" >&2; exit 2; }
-for t in v4l2-ctl i2ctransfer python3; do
+for t in v4l2-ctl python3; do
 	command -v $t >/dev/null || { echo "ERROR: $t not installed" >&2; exit 2; }
 done
 
 node=$(ls -d /sys/bus/i2c/drivers/imx500/*-001a 2>/dev/null | head -1)
 [ -n "$node" ] || { echo "ERROR: imx500 driver not bound" >&2; exit 2; }
-BUS=$(basename "$node" | cut -d- -f1)
 HWMON=$(grep -lx imx500 /sys/class/hwmon/hwmon*/name 2>/dev/null | head -1)
 TOOLS=$(dirname "$(readlink -f "$0")")/../tools
 
@@ -56,6 +56,7 @@ restore() {
 
 	def=$(v4l2-ctl -d "$DEV" -l | sed -n 's/.*frame_rate.* default=\([0-9]*\).*/\1/p')
 	v4l2-ctl -d "$DEV" --set-ctrl=bypass_mode=0,override_enable=0${def:+,frame_rate=$def}
+	v4l2-ctl -d "$DEV" --set-ctrl=test_pattern=0
 	rm -rf "$TMP"
 }
 
@@ -63,7 +64,6 @@ TMP=$(mktemp -d)
 trap restore EXIT
 FAIL=0
 
-reg() { i2ctransfer -f -y "$BUS" "$@"; }
 fail() { echo "FAIL: $*"; FAIL=1; }
 
 # Frame rate from the capture timestamps, and the count of missing frames.
@@ -82,19 +82,28 @@ missing = sum(b - a - 1 for a, b in zip(seq, seq[1:]))
 print(f"{1 / period:.3f} {missing}")
 PY
 
-# Every pixel of a frame of the solid-colour pattern.
+# Every pixel of a frame of the solid-colour pattern, or the lines of a
+# frame of the colour bars.
 cat > "$TMP/pattern.py" <<'PY'
 import sys
 import numpy as np
 
 path, w, h, fourcc = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 value = {"R": 255, "g": 191, "B": 127, "G": 63}
-order = {"RG10": "RgGB", "GR10": "gRBG", "GB10": "GBRg", "BG10": "BGgR"}[fourcc]
 a = np.fromfile(path, dtype="<u2")
 if a.size != w * h:
     sys.exit(f"frame holds {a.size} samples, expected {w * h}")
 # tensor lines follow the image
 a = a.reshape(h, w)[:{4032: 3040, 2016: 1520}[w]] >> 6
+if fourcc == "bars":
+    if (a[0::2] != a[0]).any() or (a[1::2] != a[1]).any():
+        sys.exit("the bars differ from line to line")
+    cells = a[0:2].reshape(2, -1, 2).transpose(1, 0, 2).reshape(-1, 4)
+    bars = 1 + np.count_nonzero((cells[1:] != cells[:-1]).any(axis=1))
+    if bars < 4:
+        sys.exit(f"{bars} bars in a line")
+    sys.exit(0)
+order = {"RG10": "RgGB", "GR10": "gRBG", "GB10": "GBRg", "BG10": "BGgR"}[fourcc]
 for colour, (y, x) in zip(order, ((0, 0), (0, 1), (1, 0), (1, 1))):
     plane = a[y::2, x::2]
     if plane.min() != value[colour] or plane.max() != value[colour]:
@@ -131,28 +140,39 @@ check_rate() {
 	fi
 }
 
-# check_pattern <width> <height> <frame rate> <frames to skip>
+# check_pattern <width> <height> <frame rate> <frames in 6 s>
 check_pattern() {
 	local w=$1 h=$2 fourcc temp
 
 	set_rate "$w" "$h" "$3"
 	fourcc=$(v4l2-ctl -d "$DEV" --get-fmt-video | sed -n "s/.*Pixel Format *: '\(....\)'.*/\1/p")
-	timeout 60 v4l2-ctl -d "$DEV" --stream-mmap --stream-skip="$4" \
-		--stream-count=1 --stream-to="$TMP/frame.raw" >/dev/null 2>&1 &
-	sleep 1
-	# 12-bit values, one for each colour of the Bayer cell
-	reg w4@0x1a 0x06 0x02 0x03 0xfc		# red
-	reg w4@0x1a 0x06 0x04 0x02 0xfc		# green in the red row
-	reg w4@0x1a 0x06 0x06 0x01 0xfc		# blue
-	reg w4@0x1a 0x06 0x08 0x00 0xfc		# green in the blue row
-	reg w3@0x1a 0x06 0x01 0x01
-	temp=$(cat "${HWMON%name}temp1_input" 2>/dev/null)
-	wait
-
+	# 12-bit values, one for each colour of the Bayer cell. The sensor
+	# sends the upper 10 bits.
+	v4l2-ctl -d "$DEV" --set-ctrl=red_pixel_value=1020,green_red_pixel_value=764
+	v4l2-ctl -d "$DEV" --set-ctrl=blue_pixel_value=508,green_blue_pixel_value=252
+	v4l2-ctl -d "$DEV" --set-ctrl=test_pattern=1
+	timeout 60 v4l2-ctl -d "$DEV" --stream-mmap --stream-skip=3 \
+		--stream-count=1 --stream-to="$TMP/frame.raw" >/dev/null 2>&1
+	v4l2-ctl -d "$DEV" --set-ctrl=test_pattern=0
 	if python3 "$TMP/pattern.py" "$TMP/frame.raw" "$w" "$h" "$fourcc"; then
 		echo "ok:   ${w}x${h} test pattern exact, $fourcc"
 	else
 		fail "${w}x${h}: test pattern mismatch"
+	fi
+
+	# The colour bars, switched on during a stream. A control call on the
+	# streaming device took up to 1.9 s.
+	timeout 60 v4l2-ctl -d "$DEV" --stream-mmap --stream-skip="$4" \
+		--stream-count=1 --stream-to="$TMP/frame.raw" >/dev/null 2>&1 &
+	sleep 1
+	v4l2-ctl -d "$DEV" --set-ctrl=test_pattern=2
+	temp=$(cat "${HWMON%name}temp1_input" 2>/dev/null)
+	wait
+	v4l2-ctl -d "$DEV" --set-ctrl=test_pattern=0
+	if python3 "$TMP/pattern.py" "$TMP/frame.raw" "$w" "$h" bars; then
+		echo "ok:   ${w}x${h} colour bars vertical"
+	else
+		fail "${w}x${h}: colour bars"
 	fi
 	if [ -n "$temp" ] && [ "$temp" -ge -20000 ] && [ "$temp" -le 80000 ]; then
 		echo "ok:   sensor at $((temp / 1000)) C"
@@ -206,18 +226,18 @@ v4l2-ctl -d "$DEV" --set-ctrl=bypass_mode=0
 check_rate    4032 "$H0" default  10   40
 if [ -z "$TENSORS" ]; then
 	check_rate    4032 "$H0" 13400000 13.4 54
-	check_pattern 4032 "$H0" 13400000 40
+	check_pattern 4032 "$H0" 13400000 80
 else
-	check_pattern 4032 "$H0" default 30
+	check_pattern 4032 "$H0" default 60
 	check_tensors 4032 "$H0" 6
 fi
 check_rate    4032 "$H0" 500000   0.5  4
 check_rate    2016 "$H1" default  30   120
 if [ -z "$TENSORS" ]; then
 	check_rate    2016 "$H1" 50000000 50   200
-	check_pattern 2016 "$H1" 50000000 150
+	check_pattern 2016 "$H1" 50000000 300
 else
-	check_pattern 2016 "$H1" default 100
+	check_pattern 2016 "$H1" default 180
 	check_tensors 2016 "$H1" 20
 fi
 check_rate    2016 "$H1" 500000   0.5  4
