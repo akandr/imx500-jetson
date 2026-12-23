@@ -4,18 +4,22 @@
 #
 # Capture test for the IMX500 driver. Run on the board.
 #
-#   sudo tests/capture-check.sh [/dev/videoN]
+#   sudo tests/capture-check.sh [--raw-only] [/dev/videoN]
 #
 # For each mode it measures the frame period at the default, the highest
 # and the lowest frame rate and checks that no frame is missing. At the
 # highest rate it switches the sensor to its solid-colour test pattern over
 # I2C and checks that every pixel of a frame arrives with the programmed
 # value at the Bayer position the format names. It reads the sensor
-# temperature and fails on any VI error in the kernel log.
+# temperature and fails on any VI error in the kernel log. Where the Argus
+# GStreamer source is installed it also counts the frames Argus delivers in
+# each mode. --raw-only skips that part.
 #
 # Needs v4l2-ctl, i2ctransfer and python3 with numpy.
 set -uo pipefail
 
+RAW_ONLY=""
+[ "${1:-}" = --raw-only ] && { RAW_ONLY=1; shift; }
 DEV=${1:-/dev/video0}
 [ "$(id -u)" = 0 ] || { echo "ERROR: run with sudo" >&2; exit 2; }
 for t in v4l2-ctl i2ctransfer python3; do
@@ -27,12 +31,13 @@ node=$(ls -d /sys/bus/i2c/drivers/imx500/*-001a 2>/dev/null | head -1)
 BUS=$(basename "$node" | cut -d- -f1)
 HWMON=$(grep -lx imx500 /sys/class/hwmon/hwmon*/name 2>/dev/null | head -1)
 
-# The test leaves the frame rate control at its default.
+# The test leaves the frame rate control at its default. Argus leaves
+# bypass_mode and override_enable set, and a raw capture then gets no frames.
 restore() {
 	local def
 
 	def=$(v4l2-ctl -d "$DEV" -l | sed -n 's/.*frame_rate.* default=\([0-9]*\).*/\1/p')
-	v4l2-ctl -d "$DEV" --set-ctrl=override_enable=0${def:+,frame_rate=$def}
+	v4l2-ctl -d "$DEV" --set-ctrl=bypass_mode=0,override_enable=0${def:+,frame_rate=$def}
 	rm -rf "$TMP"
 }
 
@@ -137,6 +142,24 @@ check_pattern() {
 	fi
 }
 
+# The buffers that reach the sink are counted. gst-launch exits with 0 when
+# Argus finds no camera.
+# check_argus <mode> <width> <height> <fps>
+check_argus() {
+	local out got
+
+	out=$(timeout 90 gst-launch-1.0 -v nvarguscamerasrc sensor-mode="$1" num-buffers=30 \
+		! "video/x-raw(memory:NVMM),width=$2,height=$3,framerate=$4/1" \
+		! fakesink silent=false 2>&1)
+	got=$(grep -c 'chain.*fakesink' <<<"$out")
+	if [ "$got" -lt 30 ]; then
+		fail "Argus ${2}x${3} at $4 fps: $got of 30 frames"
+		grep -iE 'error|erroneous|fail|not-negotiated' <<<"$out" | head -1 | sed 's/^/      /'
+	else
+		echo "ok:   Argus ${2}x${3} at $4 fps"
+	fi
+}
+
 # A marker in the kernel log. Counting lines of the whole log goes wrong
 # once the log wraps.
 MARK="imx500 capture-check $$"
@@ -151,6 +174,12 @@ check_rate    2016 1520 default  30   120
 check_rate    2016 1520 50000000 50   200
 check_pattern 2016 1520 50000000 150
 check_rate    2016 1520 500000   0.5  4
+
+if [ -z "$RAW_ONLY" ] && gst-inspect-1.0 nvarguscamerasrc >/dev/null 2>&1; then
+	check_argus 0 4032 3040 10
+	check_argus 1 2016 1520 30
+	check_argus 1 2016 1520 50
+fi
 
 log=$(dmesg | sed -n "/$MARK/,\$p")
 if [ -z "$log" ]; then
