@@ -4,8 +4,8 @@
  *
  * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
  *
- * Register sequences, timing constants and the sensor start-up order are
- * taken from the Raspberry Pi kernel driver:
+ * Register sequences, timing constants, the sensor start-up order and the
+ * firmware download sequence are taken from the Raspberry Pi kernel driver:
  *   drivers/media/i2c/imx500.c
  *   Copyright (C) 2024, Raspberry Pi Ltd
  *
@@ -20,18 +20,27 @@
  *   Copyright (c) 2015-2020, NVIDIA CORPORATION.  All rights reserved.
  */
 
+#include <linux/crc32.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hwmon.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/sysfs.h>
 #include <linux/version.h>
+#include <linux/workqueue.h>
 
 #include <media/tegra_v4l2_camera.h>
 #include <media/tegracam_core.h>
 
+#include "imx500_dnn_tbls.h"
 #include "imx500_mode_tbls.h"
 
 /* sensor registers */
@@ -48,6 +57,66 @@
 #define IMX500_REG_LONG_EXP_CIT_SHIFT	0x3100
 #define IMX500_REG_LONG_EXP_SHIFT	0x3210
 #define IMX500_REG_IMAGE_ONLY_MODE	0xa700
+
+/* output of the four inference channels on the CSI-2 link */
+#define IMX500_REG_DD_OUTPUT_EN		0x3050
+#define IMX500_REG_DD_X_OUT_SIZE(ch)	(0x3054 + 2 * (ch))
+#define IMX500_REG_DD_Y_OUT_SIZE(ch)	(0x305c + 2 * (ch))
+#define IMX500_REG_DD_VCID(ch)		(0x3064 + (ch))
+#define IMX500_REG_DD_DT(ch)		(0x3068 + (ch))
+#define IMX500_REG_DD_PACKING(ch)	(0x306c + (ch))
+#define IMX500_DD_DT_RAW10		0x2b
+#define IMX500_DD_PACKING_10BPP		3
+
+/* firmware download */
+#define IMX500_REG_DD_CMD_INT		0x3080
+#define IMX500_REG_DD_ST_TRANS_CMD	0xd000
+#define IMX500_REG_DD_UPDATE_CMD	0xd001
+#define IMX500_REG_DD_LOAD_MODE		0xd002
+#define IMX500_REG_DD_IMAGE_TYPE	0xd003
+#define IMX500_REG_DD_DOWNLOAD_DIV_NUM	0xd004
+#define IMX500_REG_DD_FLASH_TYPE	0xd005
+#define IMX500_REG_DD_DOWNLOAD_SIZE	0xd008
+#define IMX500_REG_DD_REF_STS		0xd010
+#define IMX500_REG_DD_CMD_REPLY_STS	0xd014
+#define IMX500_DD_REPLY_READY		0x00
+#define IMX500_DD_REPLY_DONE		0x01
+#define IMX500_DD_REPLY_UPDATE		0x10	/* set in replies to an update */
+#define IMX500_REG_DD_DOWNLOAD_STS	0xd015
+#define IMX500_DD_DOWNLOAD_STS_BUSY	1
+#define IMX500_REG_DD_SYS_STATE		0xd02a
+#define IMX500_DD_SYS_STATE_NETWORK	2	/* standby with a network */
+#define IMX500_REG_MAIN_FW_VERSION	0xd07c
+#define IMX500_REG_STRM_MODE_SEL	0xd100
+#define IMX500_STRM_MODE_DNN		4
+#define IMX500_REG_DWP_AP_VC_VOFF	0xd500
+#define IMX500_REG_DWP_AP_VC_HOFF	0xd502
+#define IMX500_REG_DWP_AP_VC_VSIZE	0xd504
+#define IMX500_REG_DWP_AP_VC_HSIZE	0xd506
+#define IMX500_REG_NETWORK_SEL		0xd701
+#define IMX500_REG_COLOUR_BALANCE_R	0xd804
+#define IMX500_REG_COLOUR_BALANCE_GR	0xd806
+#define IMX500_REG_COLOUR_BALANCE_GB	0xd808
+#define IMX500_REG_COLOUR_BALANCE_B	0xd80a
+#define IMX500_COLOUR_BALANCE_UNITY	0x0100
+#define IMX500_COLOUR_BALANCE_MAX	0x0fffU
+
+#define IMX500_FW_LOADER_NAME		"imx500_loader.fpk"
+#define IMX500_FW_MAIN_NAME		"imx500_firmware.fpk"
+
+enum imx500_fw_type {
+	IMX500_FW_LOADER,
+	IMX500_FW_MAIN,
+	IMX500_FW_NETWORK,
+};
+
+enum imx500_dd_channel {
+	IMX500_CH_KPI,
+	IMX500_CH_INPUT,
+	IMX500_CH_OUTPUT,
+	IMX500_CH_PQ,
+	IMX500_NUM_CH,
+};
 
 /*
  * Line lengths are in periods of the sensor's internal pixel clock. The
@@ -66,6 +135,17 @@
  * the binned mode, 0.35 ms, the Tegra VI rejected every frame.
  */
 #define IMX500_VBLANK_MIN		60
+/*
+ * With inference on the sensor sends the tensor lines after the image, at
+ * the time the network has its result. The limit of the Raspberry Pi driver
+ * applies. With SSD MobileNet the last tensor line of a 2016x1520 frame left
+ * the sensor up to 32.5 ms after the frame start, of 33.3 ms at this limit.
+ */
+#define IMX500_VBLANK_MIN_DNN		1117
+/* A tensor line carries at most this many bytes, as on the Raspberry Pi. */
+#define IMX500_TENSOR_LINE_MAX		2560
+#define IMX500_TENSOR_LINES_MIN		4
+#define IMX500_NW_LINES_MAX		2046
 #define IMX500_ANA_GAIN_MAX		978
 #define IMX500_DGTL_GAIN_UNITY		0x0100
 #define IMX500_DGTL_GAIN_MAX		0x0fff
@@ -85,6 +165,11 @@ static const struct imx500_timing {
 #define RP2040_FIXED_SIZE_CMD		0x81
 #define RP2040_CMD_GPIO_ST_CL		0x0b
 #define RP2040_CMD_GPIO_OE		0x0c
+#define RP2040_DIRECT_CMD		0x00
+#define RP2040_DIRECT_CS		0x07
+#define RP2040_DIRECT_CS_ACTIVE		0x10
+#define RP2040_DIRECT_EMIT		0x08
+#define RP2040_EMIT_MAX			4096
 #define RP2040_GPIO(n)			BIT((n) + 8)
 #define RP2040_GPIO_LED			RP2040_GPIO(19)
 #define RP2040_GPIO_RESET		RP2040_GPIO(20)
@@ -107,6 +192,23 @@ static const struct of_device_id imx500_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, imx500_of_match);
 
+static char *network = "imx500_network.rpk";
+module_param(network, charp, 0444);
+MODULE_PARM_DESC(network, "network file loaded at probe for the modes with tensor lines");
+
+/*
+ * The network gets an image from the sensor's own pipeline. The pipeline
+ * has no automatic white balance. The defaults are the gains for 4500 K in
+ * Raspberry Pi's libcamera tuning file for the IMX500.
+ */
+static uint wb_red = 534;
+module_param(wb_red, uint, 0644);
+MODULE_PARM_DESC(wb_red, "red gain of the network input, 256 is 1.0");
+
+static uint wb_blue = 428;
+module_param(wb_blue, uint, 0644);
+MODULE_PARM_DESC(wb_blue, "blue gain of the network input, 256 is 1.0");
+
 static const u32 ctrl_cid_list[] = {
 	TEGRA_CAMERA_CID_GAIN,
 	TEGRA_CAMERA_CID_EXPOSURE,
@@ -122,7 +224,27 @@ struct imx500 {
 	unsigned int			long_exp_shift;
 	s64				exposure;
 	bool				streaming;
+	/* lines after the image in each mode, from active_h */
+	u32				tensor_lines[ARRAY_SIZE(imx500_frmfmt)];
+	bool				tensor_modes;
+	/* held for a load and for a stream start, in_use bars a load */
+	struct mutex			lock;
+	struct work_struct		load_work;
+	bool				removing;
 	bool				powered;
+	bool				in_use;
+	bool				fw_loaded;
+	bool				nw_loaded;
+	int				load_err;
+	/* protects nw_name */
+	spinlock_t			name_lock;
+	char				nw_name[64];
+	u32				nw_crc;
+	size_t				nw_size;
+	/* input and output tensor lines of 2560 bytes the network asks for */
+	u32				nw_lines[2];
+	struct camera_common_frmfmt	frmfmt[ARRAY_SIZE(imx500_frmfmt)];
+	struct camera_common_sensor_ops	ops;
 	struct camera_common_data	*s_data;
 	struct tegracam_device		*tc_dev;
 };
@@ -156,15 +278,26 @@ static int imx500_bridge_info(struct imx500 *priv, u8 *info)
 	return -ETIMEDOUT;
 }
 
-static int imx500_bridge_cmd(struct imx500 *priv, u8 cmd, u32 a, u32 b)
+static int imx500_bridge_send(struct imx500 *priv, const u8 *buf, size_t len)
 {
 	u8 info[RP2040_INFO_SIZE];
-	u8 buf[10];
-	int ret, i;
+	int ret;
 
 	ret = imx500_bridge_info(priv, info);
 	if (ret)
 		return ret;
+
+	ret = i2c_master_send(priv->bridge, buf, len);
+	if (ret != len)
+		return ret < 0 ? ret : -EIO;
+
+	return 0;
+}
+
+static int imx500_bridge_cmd(struct imx500 *priv, u8 cmd, u32 a, u32 b)
+{
+	u8 buf[10];
+	int i;
 
 	buf[0] = RP2040_FIXED_SIZE_CMD;
 	buf[1] = cmd;
@@ -173,11 +306,7 @@ static int imx500_bridge_cmd(struct imx500 *priv, u8 cmd, u32 a, u32 b)
 		buf[6 + i] = b >> (8 * i);
 	}
 
-	ret = i2c_master_send(priv->bridge, buf, sizeof(buf));
-	if (ret != sizeof(buf))
-		return ret < 0 ? ret : -EIO;
-
-	return 0;
+	return imx500_bridge_send(priv, buf, sizeof(buf));
 }
 
 static int imx500_bridge_gpio(struct imx500 *priv, u32 set, u32 clear)
@@ -190,6 +319,48 @@ static int imx500_bridge_gpio(struct imx500 *priv, u32 set, u32 clear)
 			"RP2040 GPIO command failed (%d)\n", err);
 
 	return err;
+}
+
+/*
+ * The RP2040 clocks the bytes out on the SPI input of the sensor. Each
+ * command carries up to 4096 bytes over I2C, so the rate is that of the I2C
+ * bus, 39 kB/s at 400 kHz.
+ */
+static int imx500_bridge_spi_write(struct imx500 *priv, const u8 *data,
+				   size_t len)
+{
+	u8 cs[] = { RP2040_DIRECT_CMD, RP2040_DIRECT_CS,
+		    RP2040_DIRECT_CS_ACTIVE };
+	int err, err2;
+	u8 *buf;
+
+	buf = kmalloc(RP2040_EMIT_MAX + 2, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	buf[0] = RP2040_DIRECT_CMD;
+	buf[1] = RP2040_DIRECT_EMIT;
+
+	err = imx500_bridge_send(priv, cs, sizeof(cs));
+	while (len && !err) {
+		size_t n = min_t(size_t, len, RP2040_EMIT_MAX);
+
+		if (priv->removing || fatal_signal_pending(current)) {
+			err = -EINTR;
+			break;
+		}
+
+		memcpy(buf + 2, data, n);
+		err = imx500_bridge_send(priv, buf, n + 2);
+		data += n;
+		len -= n;
+	}
+
+	cs[2] = 0;
+	err2 = imx500_bridge_send(priv, cs, sizeof(cs));
+	kfree(buf);
+
+	return err ? err : err2;
 }
 
 static int imx500_bridge_init(struct imx500 *priv)
@@ -255,6 +426,31 @@ static int imx500_write_reg16(struct camera_common_data *s_data, u16 addr,
 	return err;
 }
 
+/* Registers wider than a byte are big-endian. */
+static int imx500_write_regn(struct camera_common_data *s_data, u16 addr,
+			     unsigned int len, u32 val)
+{
+	int err = 0;
+
+	while (len-- && !err)
+		err = imx500_write_reg(s_data, addr++, val >> (8 * len));
+
+	return err;
+}
+
+static int imx500_write_regs(struct camera_common_data *s_data,
+			     const struct imx500_reg *regs, unsigned int num)
+{
+	unsigned int i;
+	int err = 0;
+
+	for (i = 0; i < num && !err; i++)
+		err = imx500_write_regn(s_data, regs[i].addr, regs[i].len,
+					regs[i].val);
+
+	return err;
+}
+
 static int imx500_write_table(struct imx500 *priv, const struct reg_8 *table)
 {
 	return regmap_util_write_table_8(priv->s_data->regmap, table, NULL, 0,
@@ -307,6 +503,12 @@ static int imx500_set_gain(struct tegracam_device *tc_dev, s64 val)
 	return imx500_write_reg16(s_data, IMX500_REG_DIGITAL_GAIN, dgain);
 }
 
+static u32 imx500_frame_length_min(struct imx500 *priv, unsigned int mode)
+{
+	return imx500_timings[mode].height + (priv->tensor_lines[mode] ?
+		IMX500_VBLANK_MIN_DNN : IMX500_VBLANK_MIN);
+}
+
 static int imx500_set_exposure(struct tegracam_device *tc_dev, s64 val)
 {
 	struct camera_common_data *s_data = tc_dev->s_data;
@@ -326,7 +528,8 @@ static int imx500_set_exposure(struct tegracam_device *tc_dev, s64 val)
 	priv->exposure = val;
 
 	if (!priv->frame_length)
-		priv->frame_length = t->height + IMX500_VBLANK_MIN;
+		priv->frame_length = imx500_frame_length_min(priv,
+							     s_data->mode);
 
 	/* The register counts units of 2^shift lines, like the frame length. */
 	lines = div64_u64(val * IMX500_PIXEL_RATE,
@@ -362,8 +565,8 @@ static int imx500_set_frame_rate(struct tegracam_device *tc_dev, s64 val)
 				 mode->control_properties.framerate_factor,
 				 (u64)t->line_length * val);
 
-	if (frame_length < t->height + IMX500_VBLANK_MIN)
-		frame_length = t->height + IMX500_VBLANK_MIN;
+	if (frame_length < imx500_frame_length_min(priv, s_data->mode))
+		frame_length = imx500_frame_length_min(priv, s_data->mode);
 
 	/*
 	 * A frame longer than the register holds is counted in units of
@@ -445,9 +648,14 @@ static int imx500_power_on(struct camera_common_data *s_data)
 {
 	struct imx500 *priv = s_data->priv;
 
+	/* set_mode cannot wait for a load, the capture times out in 2.5 s. */
+	flush_work(&priv->load_work);
+
+	mutex_lock(&priv->lock);
 	if (!priv->powered && imx500_sensor_on(priv))
 		dev_err(s_data->dev, "could not turn the sensor on\n");
 	s_data->power->state = SWITCH_ON;
+	mutex_unlock(&priv->lock);
 
 	return 0;
 }
@@ -456,12 +664,20 @@ static int imx500_power_off(struct camera_common_data *s_data)
 {
 	struct imx500 *priv = s_data->priv;
 
-	imx500_sensor_off(priv);
+	mutex_lock(&priv->lock);
+	/*
+	 * Reset clears the firmware, and a load takes from 11 s to minutes.
+	 * A sensor with firmware stays in standby between streams.
+	 */
+	if (!priv->fw_loaded)
+		imx500_sensor_off(priv);
+	priv->in_use = false;
 	priv->streaming = false;
 	priv->frame_length = 0;
 	priv->long_exp_shift = 0;
 	priv->exposure = 0;
 	s_data->power->state = SWITCH_OFF;
+	mutex_unlock(&priv->lock);
 
 	return 0;
 }
@@ -554,11 +770,491 @@ static int imx500_apply_ctrls(struct tegracam_device *tc_dev)
 	return err;
 }
 
+static int imx500_poll_reg(struct camera_common_data *s_data, u16 addr,
+			   u8 old, unsigned int tries, u8 *val)
+{
+	int err;
+
+	do {
+		err = imx500_read_reg(s_data, addr, val);
+		if (err)
+			return err;
+		if (*val != old)
+			return 0;
+		msleep(50);
+	} while (--tries);
+
+	return -ETIMEDOUT;
+}
+
+/*
+ * A firmware file is a row of blocks. A block has a 32-byte header that
+ * starts with "9464" and the big-endian size of header and body, and a
+ * 64-byte footer that ends in "3695".
+ */
+static size_t imx500_fw_valid_size(const u8 *data, size_t len)
+{
+	size_t total = 0;
+
+	while (len - total >= 32 && !memcmp(data + total, "9464", 4)) {
+		const u8 *blk = data + total;
+		size_t body = (u32)blk[4] << 24 | blk[5] << 16 | blk[6] << 8 |
+			      blk[7];
+		size_t size = body + 64;
+
+		/* A block locked to one device has 32 more bytes. */
+		if (blk[0x0e] & 1)
+			size += 32;
+		if (size > len - total || memcmp(blk + body + 60, "3695", 4))
+			break;
+		total += size;
+	}
+
+	return total;
+}
+
+/* Send one firmware image through the RP2040, in parts of 1 MiB. */
+static int imx500_fw_transfer(struct imx500 *priv, const u8 *fw, size_t len,
+			      enum imx500_fw_type type, bool update)
+{
+	struct camera_common_data *s_data = priv->s_data;
+	size_t size = imx500_fw_valid_size(fw, len);
+	const struct imx500_reg request[] = {
+		{ IMX500_REG_DD_FLASH_TYPE, 1, 2 },
+		{ IMX500_REG_DD_LOAD_MODE, 1, 0 },	/* from the host */
+		{ IMX500_REG_DD_IMAGE_TYPE, 1, type },
+		{ IMX500_REG_DD_DOWNLOAD_DIV_NUM, 1, (size - 1) / SZ_1M },
+		{ IMX500_REG_DD_DOWNLOAD_SIZE, 4, size },
+		{ update ? IMX500_REG_DD_UPDATE_CMD :
+			   IMX500_REG_DD_ST_TRANS_CMD, 1, update ? 0 : type },
+		{ IMX500_REG_DD_CMD_INT, 1, update },
+	};
+	u8 flag = update ? IMX500_DD_REPLY_UPDATE : 0;
+	u8 count, reply, sts;
+	size_t off;
+	int err;
+
+	if (!size || size % 4)
+		return -EINVAL;
+
+	/* The first byte of the status counts the replies. */
+	err = imx500_read_reg(s_data, IMX500_REG_DD_REF_STS, &count);
+	if (!err)
+		err = imx500_write_regs(s_data, request, ARRAY_SIZE(request));
+	if (!err)
+		err = imx500_poll_reg(s_data, IMX500_REG_DD_REF_STS, count, 20,
+				      &count);
+	if (!err)
+		err = imx500_read_reg(s_data, IMX500_REG_DD_CMD_REPLY_STS,
+				      &reply);
+	if (err)
+		return err;
+	if (reply != (flag | IMX500_DD_REPLY_READY))
+		return -EBUSY;
+
+	/* The module's LED is on while data goes to the sensor. */
+	imx500_bridge_gpio(priv, RP2040_GPIO_LED, 0);
+	for (off = 0; off < size && !err; off += SZ_1M) {
+		err = imx500_poll_reg(s_data, IMX500_REG_DD_DOWNLOAD_STS,
+				      IMX500_DD_DOWNLOAD_STS_BUSY, 100, &sts);
+		if (!err)
+			err = imx500_bridge_spi_write(priv, fw + off,
+						      min_t(size_t, size - off,
+							    SZ_1M));
+	}
+	imx500_bridge_gpio(priv, 0, RP2040_GPIO_LED);
+	if (err)
+		return err;
+
+	err = imx500_poll_reg(s_data, IMX500_REG_DD_REF_STS, count, 20, &count);
+	if (!err)
+		err = imx500_read_reg(s_data, IMX500_REG_DD_CMD_REPLY_STS,
+				      &reply);
+	if (err)
+		return err;
+
+	return reply == (flag | IMX500_DD_REPLY_DONE) ? 0 : -EREMOTEIO;
+}
+
+static int imx500_load_firmware(struct imx500 *priv)
+{
+	struct camera_common_data *s_data = priv->s_data;
+	const struct firmware *loader = NULL, *main = NULL;
+	struct device *dev = s_data->dev;
+	u8 ver[4];
+	int err;
+
+	err = request_firmware(&loader, IMX500_FW_LOADER_NAME, dev);
+	if (!err)
+		err = request_firmware(&main, IMX500_FW_MAIN_NAME, dev);
+	if (err) {
+		dev_err(dev, "the modes with tensor lines need %s and %s\n",
+			IMX500_FW_LOADER_NAME, IMX500_FW_MAIN_NAME);
+		goto out;
+	}
+
+	err = imx500_write_reg(s_data, IMX500_REG_IMAGE_ONLY_MODE, 0);
+	if (!err)
+		err = imx500_write_table(priv, imx500_common);
+	if (!err)
+		err = imx500_fw_transfer(priv, loader->data, loader->size,
+					 IMX500_FW_LOADER, false);
+	if (!err)
+		err = imx500_fw_transfer(priv, main->data, main->size,
+					 IMX500_FW_MAIN, false);
+	if (!err)
+		err = regmap_bulk_read(s_data->regmap,
+				       IMX500_REG_MAIN_FW_VERSION, ver,
+				       sizeof(ver));
+	if (!err)
+		err = imx500_write_regs(s_data, imx500_dnn_regs,
+					ARRAY_SIZE(imx500_dnn_regs));
+	if (err) {
+		dev_err(dev, "firmware load failed (%d)\n", err);
+		goto out;
+	}
+
+	dev_info(dev, "firmware version %02x.%02x.%02x\n", ver[1], ver[2],
+		 ver[3]);
+	priv->fw_loaded = true;
+	priv->nw_loaded = false;
+out:
+	release_firmware(main);
+	release_firmware(loader);
+
+	return err;
+}
+
+/* The register list is the member imx500_regs of a newc cpio archive. */
+static const u8 *imx500_find_nw_regs(const u8 *data, size_t len, size_t *size)
+{
+	static const char name[] = "imx500_regs";
+	const size_t hdr = 110;
+
+	while (len >= hdr && !memcmp(data, "070701", 6)) {
+		char field[9] = "";
+		u32 filesize, namesize;
+		size_t start, next;
+
+		memcpy(field, data + 54, 8);
+		if (kstrtou32(field, 16, &filesize))
+			break;
+		memcpy(field, data + 94, 8);
+		if (kstrtou32(field, 16, &namesize))
+			break;
+
+		start = ALIGN(hdr + namesize, 4);
+		if (start > len || filesize > len - start)
+			break;
+		if (namesize == sizeof(name) &&
+		    !memcmp(data + hdr, name, sizeof(name))) {
+			*size = filesize;
+			return data + start;
+		}
+
+		next = start + ALIGN(filesize, 4);
+		if (next > len)
+			break;
+		data += next;
+		len -= next;
+	}
+
+	return NULL;
+}
+
+/*
+ * A network file holds the network and a list of registers for its input.
+ * The list may set the input conversion block, 0xd600 to 0xd7ff, and the
+ * line counts of the two tensors.
+ */
+static int imx500_write_nw_regs(struct imx500 *priv, const u8 *regs,
+				size_t size, u32 *lines)
+{
+	struct camera_common_data *s_data = priv->s_data;
+	size_t i;
+	int err;
+
+	lines[0] = 0;
+	lines[1] = 0;
+
+	for (i = 0; i < size; i += 7) {
+		u16 addr = regs[i] | regs[i + 1] << 8;
+		u8 len = regs[i + 2];
+		u32 val = regs[i + 3] | regs[i + 4] << 8 | regs[i + 5] << 16 |
+			  (u32)regs[i + 6] << 24;
+
+		if (addr == IMX500_REG_DD_Y_OUT_SIZE(IMX500_CH_INPUT) ||
+		    addr == IMX500_REG_DD_Y_OUT_SIZE(IMX500_CH_OUTPUT)) {
+			if (val > IMX500_NW_LINES_MAX)
+				return -EINVAL;
+			lines[addr == IMX500_REG_DD_Y_OUT_SIZE(IMX500_CH_OUTPUT)] = val;
+			continue;
+		}
+
+		if (addr < 0xd600 || addr > 0xd7ff ||
+		    (len != 1 && len != 2 && len != 4))
+			return -EINVAL;
+
+		err = imx500_write_regn(s_data, addr, len, val);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+/*
+ * The network counts lines of 2560 bytes, a header line and then the data.
+ * Each output tensor starts on a new line, so a narrower mode can need one
+ * more line for each of them.
+ */
+static u32 imx500_scale_lines(u32 lines, u32 width, bool output)
+{
+	if (!lines || width >= IMX500_TENSOR_LINE_MAX)
+		return lines;
+
+	return 1 + DIV_ROUND_UP((lines - 1) * IMX500_TENSOR_LINE_MAX, width) +
+	       (output ? lines - 1 : 0);
+}
+
+/*
+ * Lines of the input tensor and of the output tensors in a mode. The input
+ * tensor is left out when the mode has no room for both.
+ */
+static int imx500_tensor_layout(struct imx500 *priv, unsigned int mode,
+				u32 *in, u32 *out)
+{
+	u32 width = priv->frmfmt[mode].size.width;
+	u32 room = priv->tensor_lines[mode] - 2;
+
+	*in = imx500_scale_lines(priv->nw_lines[0], width, false);
+	*out = imx500_scale_lines(priv->nw_lines[1], width, true);
+	if (*out > room)
+		return -ENOSPC;
+	if (*in > room - *out)
+		*in = 0;
+	*out = room - *in;
+
+	return 0;
+}
+
+static void imx500_set_nw_name(struct imx500 *priv, const char *name)
+{
+	spin_lock(&priv->name_lock);
+	strscpy(priv->nw_name, name, sizeof(priv->nw_name));
+	spin_unlock(&priv->name_lock);
+}
+
+static int imx500_load_network(struct imx500 *priv, const char *name)
+{
+	struct camera_common_data *s_data = priv->s_data;
+	struct device *dev = s_data->dev;
+	const struct firmware *fw;
+	size_t valid, size = 0;
+	const u8 *regs;
+	unsigned int mode;
+	ktime_t start;
+	u32 lines[2];
+	u8 state;
+	u32 crc;
+	int err;
+
+	err = request_firmware(&fw, name, dev);
+	if (err) {
+		dev_err(dev, "could not read the network file %s (%d)\n",
+			name, err);
+		return err;
+	}
+
+	crc = crc32(~0, fw->data, fw->size);
+	if (priv->nw_loaded && priv->nw_size == fw->size && priv->nw_crc == crc)
+		goto loaded;
+
+	valid = imx500_fw_valid_size(fw->data, fw->size);
+	regs = imx500_find_nw_regs(fw->data + valid, fw->size - valid, &size);
+	if (!valid || !regs || size % 7) {
+		dev_err(dev, "%s is not a network file\n", name);
+		err = -EINVAL;
+		goto out;
+	}
+
+	dev_info(dev, "loading %s, %zu kB\n", name, valid / 1000);
+	start = ktime_get();
+	priv->nw_loaded = false;
+	imx500_set_nw_name(priv, "");
+
+	err = imx500_write_nw_regs(priv, regs, size, lines);
+	if (!err)
+		err = imx500_read_reg(s_data, IMX500_REG_DD_SYS_STATE, &state);
+	if (!err)
+		err = imx500_fw_transfer(priv, fw->data, fw->size,
+					 IMX500_FW_NETWORK,
+					 state == IMX500_DD_SYS_STATE_NETWORK);
+	if (!err)
+		err = imx500_write_reg(s_data, IMX500_REG_NETWORK_SEL, 0);
+	if (err) {
+		dev_err(dev, "load of %s failed (%d)\n", name, err);
+		priv->fw_loaded = false;
+		goto out;
+	}
+
+	dev_info(dev, "network loaded in %lld s\n",
+		 ktime_ms_delta(ktime_get(), start) / 1000);
+	priv->nw_lines[0] = lines[0];
+	priv->nw_lines[1] = lines[1];
+	priv->nw_crc = crc;
+	priv->nw_size = fw->size;
+	priv->nw_loaded = true;
+
+	for (mode = 0; mode < ARRAY_SIZE(priv->frmfmt); mode++) {
+		u32 in, out;
+
+		if (!priv->tensor_lines[mode] || !lines[0])
+			continue;
+		if (imx500_tensor_layout(priv, mode, &in, &out) || !in)
+			dev_info(dev, "mode%u has no room for the input tensor\n",
+				 mode);
+	}
+loaded:
+	imx500_set_nw_name(priv, name);
+out:
+	release_firmware(fw);
+
+	return err;
+}
+
+/*
+ * Called with the lock held. A firmware load starts from reset, an earlier
+ * one may have stopped half way. The firmware does not load with the
+ * temperature sensor on. A sensor without firmware is left off.
+ */
+static int imx500_load(struct imx500 *priv, const char *name)
+{
+	int err = 0;
+
+	if (!priv->fw_loaded) {
+		priv->nw_loaded = false;
+		imx500_set_nw_name(priv, "");
+		imx500_sensor_off(priv);
+		usleep_range(1000, 2000);
+		err = imx500_sensor_on(priv);
+		if (!err)
+			err = imx500_load_firmware(priv);
+	}
+	if (!err)
+		err = imx500_write_reg(priv->s_data, IMX500_REG_TEMP_CTRL, 0);
+	if (!err)
+		err = imx500_load_network(priv, name);
+	if (!priv->fw_loaded)
+		imx500_sensor_off(priv);
+	priv->load_err = err;
+
+	return err;
+}
+
+/* An I2C transfer to the RP2040 can time out while the system boots. */
+static void imx500_load_work(struct work_struct *work)
+{
+	struct imx500 *priv = container_of(work, struct imx500, load_work);
+	unsigned int tries = 3;
+	int err;
+
+	mutex_lock(&priv->lock);
+	do {
+		if (priv->in_use || priv->removing)
+			break;
+		err = imx500_load(priv, network);
+	} while (err && err != -ENOENT && err != -EINVAL && --tries);
+	mutex_unlock(&priv->lock);
+}
+
+/*
+ * Tegra's VI drops a frame with lines of another data type after the image.
+ * The four inference channels are sent as RAW10 lines of the image width
+ * with one byte in the upper 8 bits of each pixel. Order: one KPI line, the
+ * input tensor, the output tensors, one PQ line. The output channel takes
+ * the lines no tensor needs, and the frame always has the height of the
+ * mode.
+ */
+static int imx500_setup_inference(struct imx500 *priv)
+{
+	struct camera_common_data *s_data = priv->s_data;
+	u32 width = priv->frmfmt[s_data->mode].size.width;
+	u32 lines[IMX500_NUM_CH] = { 1, 0, 0, 1 };
+	unsigned int ch;
+	int err;
+
+	err = imx500_tensor_layout(priv, s_data->mode, &lines[IMX500_CH_INPUT],
+				   &lines[IMX500_CH_OUTPUT]);
+	if (err) {
+		dev_err(s_data->dev,
+			"the mode has too few lines for the output tensors\n");
+		return err;
+	}
+
+	for (ch = 0; ch < IMX500_NUM_CH && !err; ch++) {
+		const struct imx500_reg regs[] = {
+			{ IMX500_REG_DD_X_OUT_SIZE(ch), 2, width },
+			{ IMX500_REG_DD_Y_OUT_SIZE(ch), 2, lines[ch] },
+			{ IMX500_REG_DD_VCID(ch), 1, 0 },
+			{ IMX500_REG_DD_DT(ch), 1, IMX500_DD_DT_RAW10 },
+			{ IMX500_REG_DD_PACKING(ch), 1,
+			  IMX500_DD_PACKING_10BPP },
+		};
+
+		err = imx500_write_regs(s_data, regs, ARRAY_SIZE(regs));
+	}
+	if (!err) {
+		const struct imx500_reg regs[] = {
+			/* image and inference data, both on the link */
+			{ IMX500_REG_DD_OUTPUT_EN, 1, 1 },
+			{ IMX500_REG_DD_OUTPUT_EN + 1, 1, 1 },
+			{ IMX500_REG_DD_OUTPUT_EN + 2, 1, 1 },
+			/* the network sees the whole pixel array */
+			{ IMX500_REG_DWP_AP_VC_HOFF, 2, 0 },
+			{ IMX500_REG_DWP_AP_VC_VOFF, 2, 0 },
+			{ IMX500_REG_DWP_AP_VC_HSIZE, 2, 4056 },
+			{ IMX500_REG_DWP_AP_VC_VSIZE, 2, 3040 },
+			{ IMX500_REG_COLOUR_BALANCE_R, 2,
+			  clamp(wb_red, 1U, IMX500_COLOUR_BALANCE_MAX) },
+			{ IMX500_REG_COLOUR_BALANCE_GR, 2,
+			  IMX500_COLOUR_BALANCE_UNITY },
+			{ IMX500_REG_COLOUR_BALANCE_GB, 2,
+			  IMX500_COLOUR_BALANCE_UNITY },
+			{ IMX500_REG_COLOUR_BALANCE_B, 2,
+			  clamp(wb_blue, 1U, IMX500_COLOUR_BALANCE_MAX) },
+			{ IMX500_REG_STRM_MODE_SEL, 1, IMX500_STRM_MODE_DNN },
+		};
+
+		err = imx500_write_regs(s_data, regs, ARRAY_SIZE(regs));
+	}
+
+	return err;
+}
+
+/*
+ * tegra-capture-vi waits 2.5 s for the first frame from the moment it calls
+ * set_mode. Once that time ran out it drops every later frame. A load takes
+ * longer, so a stream start does not wait for one.
+ */
 static int imx500_set_mode(struct tegracam_device *tc_dev)
 {
 	struct imx500 *priv = tegracam_get_privdata(tc_dev);
 	struct camera_common_data *s_data = tc_dev->s_data;
+	u32 tensor_lines = priv->tensor_lines[s_data->mode];
 	int err = 0;
+
+	if (!mutex_trylock(&priv->lock)) {
+		dev_err(tc_dev->dev, "a network is loading\n");
+		return -EBUSY;
+	}
+
+	if (tensor_lines && !priv->nw_loaded) {
+		dev_err(tc_dev->dev, "mode%u needs a network, none is loaded\n",
+			s_data->mode);
+		err = priv->load_err ? priv->load_err : -EAGAIN;
+		goto out;
+	}
 
 	if (!priv->powered)
 		err = imx500_sensor_on(priv);
@@ -566,18 +1262,25 @@ static int imx500_set_mode(struct tegracam_device *tc_dev)
 	if (!err)
 		err = imx500_write_reg(s_data, IMX500_REG_TEMP_CTRL, 0);
 	if (!err)
-		err = imx500_write_reg(s_data, IMX500_REG_IMAGE_ONLY_MODE, 1);
+		err = imx500_write_reg(s_data, IMX500_REG_IMAGE_ONLY_MODE,
+				       !tensor_lines);
 	if (!err)
 		err = imx500_write_table(priv, imx500_common);
+	if (!err && tensor_lines)
+		err = imx500_setup_inference(priv);
 	if (!err)
 		err = imx500_write_table(priv, imx500_mode_table[s_data->mode]);
 	if (!err)
 		err = imx500_write_reg(s_data, IMX500_REG_ORIENTATION,
 				       imx500_orientation(s_data));
-	if (err)
-		return err;
+	if (!err)
+		err = imx500_apply_ctrls(tc_dev);
+	if (!err)
+		priv->in_use = true;
+out:
+	mutex_unlock(&priv->lock);
 
-	return imx500_apply_ctrls(tc_dev);
+	return err;
 }
 
 static int imx500_start_streaming(struct tegracam_device *tc_dev)
@@ -588,6 +1291,8 @@ static int imx500_start_streaming(struct tegracam_device *tc_dev)
 	err = imx500_write_table(priv, imx500_start_stream);
 	if (!err)
 		priv->streaming = true;
+	else
+		priv->in_use = false;
 
 	return err;
 }
@@ -595,10 +1300,13 @@ static int imx500_start_streaming(struct tegracam_device *tc_dev)
 static int imx500_stop_streaming(struct tegracam_device *tc_dev)
 {
 	struct imx500 *priv = tegracam_get_privdata(tc_dev);
+	int err;
 
 	priv->streaming = false;
+	err = imx500_write_table(priv, imx500_stop_stream);
+	priv->in_use = false;
 
-	return imx500_write_table(priv, imx500_stop_stream);
+	return err;
 }
 
 static struct camera_common_sensor_ops imx500_common_ops = {
@@ -615,6 +1323,52 @@ static struct camera_common_sensor_ops imx500_common_ops = {
 	.start_streaming = imx500_start_streaming,
 	.stop_streaming = imx500_stop_streaming,
 };
+
+/*
+ * A mode with an active_h above the image height carries tensor lines in
+ * the rows after the image.
+ */
+static int imx500_parse_modes(struct imx500 *priv, struct device *dev)
+{
+	unsigned int i;
+
+	priv->ops = imx500_common_ops;
+	priv->ops.frmfmt_table = priv->frmfmt;
+	memcpy(priv->frmfmt, imx500_frmfmt, sizeof(priv->frmfmt));
+
+	for (i = 0; i < ARRAY_SIZE(priv->frmfmt); i++) {
+		u32 image = imx500_timings[i].height;
+		struct device_node *mode;
+		const char *str = NULL;
+		u32 height = 0;
+		char name[8];
+
+		snprintf(name, sizeof(name), "mode%u", i);
+		mode = of_get_child_by_name(dev->of_node, name);
+		if (!mode)
+			continue;
+		of_property_read_string(mode, "active_h", &str);
+		of_node_put(mode);
+
+		if (!str || kstrtou32(str, 10, &height) || height < image ||
+		    (height > image &&
+		     height - image < IMX500_TENSOR_LINES_MIN)) {
+			dev_err(dev, "%s: active_h must be %u, or %u or more\n",
+				name, image, image + IMX500_TENSOR_LINES_MIN);
+			return -EINVAL;
+		}
+		if (height == image)
+			continue;
+
+		priv->tensor_modes = true;
+		priv->tensor_lines[i] = height - image;
+		priv->frmfmt[i].size.height = height;
+		/* the first entry is the rate at the blanking for tensors */
+		priv->frmfmt[i].num_framerates = 1;
+	}
+
+	return 0;
+}
 
 static int imx500_board_setup(struct imx500 *priv)
 {
@@ -705,6 +1459,68 @@ static void imx500_ctrl_to_default(struct tegracam_device *tc_dev, u32 cid)
 		v4l2_ctrl_s_ctrl_int64(ctrl, ctrl->default_value);
 }
 
+static ssize_t network_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct imx500 *priv = to_camera_common_data(dev)->priv;
+	ssize_t len;
+
+	spin_lock(&priv->name_lock);
+	len = sysfs_emit(buf, "%s\n", priv->nw_name);
+	spin_unlock(&priv->name_lock);
+
+	return len;
+}
+
+/* Returns when the network is loaded. That takes 25 s for each megabyte. */
+static ssize_t network_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct imx500 *priv = to_camera_common_data(dev)->priv;
+	char buf_name[sizeof(priv->nw_name)];
+	char *name;
+	int err;
+
+	if (count >= sizeof(buf_name))
+		return -ENAMETOOLONG;
+	strscpy(buf_name, buf, sizeof(buf_name));
+	name = strim(buf_name);
+	if (!*name)
+		return -EINVAL;
+
+	err = mutex_lock_killable(&priv->lock);
+	if (err)
+		return err;
+	err = priv->in_use ? -EBUSY : imx500_load(priv, name);
+	mutex_unlock(&priv->lock);
+
+	return err ? err : count;
+}
+static DEVICE_ATTR_RW(network);
+
+static umode_t imx500_attr_is_visible(struct kobject *kobj,
+				      struct attribute *attr, int n)
+{
+	struct imx500 *priv = to_camera_common_data(kobj_to_dev(kobj))->priv;
+
+	return priv->tensor_modes ? attr->mode : 0;
+}
+
+static struct attribute *imx500_attrs[] = {
+	&dev_attr_network.attr,
+	NULL
+};
+
+static const struct attribute_group imx500_group = {
+	.attrs = imx500_attrs,
+	.is_visible = imx500_attr_is_visible,
+};
+
+static const struct attribute_group *imx500_groups[] = {
+	&imx500_group,
+	NULL
+};
+
 static int imx500_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -719,6 +1535,9 @@ static int imx500_probe(struct i2c_client *client)
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+	mutex_init(&priv->lock);
+	spin_lock_init(&priv->name_lock);
+	INIT_WORK(&priv->load_work, imx500_load_work);
 
 	tc_dev = devm_kzalloc(dev, sizeof(*tc_dev), GFP_KERNEL);
 	if (!tc_dev)
@@ -738,12 +1557,16 @@ static int imx500_probe(struct i2c_client *client)
 		goto err_disable;
 	}
 
+	err = imx500_parse_modes(priv, dev);
+	if (err)
+		goto err_bridge;
+
 	priv->i2c_client = client;
 	tc_dev->client = client;
 	tc_dev->dev = dev;
 	strscpy(tc_dev->name, "imx500", sizeof(tc_dev->name));
 	tc_dev->dev_regmap_config = &sensor_regmap_config;
-	tc_dev->sensor_ops = &imx500_common_ops;
+	tc_dev->sensor_ops = &priv->ops;
 	tc_dev->v4l2sd_internal_ops = &imx500_subdev_internal_ops;
 	tc_dev->tcctrl_ops = &imx500_ctrl_ops;
 
@@ -775,6 +1598,9 @@ static int imx500_probe(struct i2c_client *client)
 		dev_warn(dev, "no temperature reading (%ld)\n",
 			 PTR_ERR(hwmon));
 
+	if (priv->tensor_modes)
+		schedule_work(&priv->load_work);
+
 	return 0;
 
 err_unregister:
@@ -792,6 +1618,10 @@ static void imx500_remove(struct i2c_client *client)
 	struct camera_common_data *s_data = to_camera_common_data(&client->dev);
 	struct imx500 *priv = s_data->priv;
 
+	priv->removing = true;
+	cancel_work_sync(&priv->load_work);
+	priv->fw_loaded = false;
+	imx500_power_off(s_data);
 	tegracam_v4l2subdev_unregister(priv->tc_dev);
 	tegracam_device_unregister(priv->tc_dev);
 	i2c_unregister_device(priv->bridge);
@@ -817,6 +1647,7 @@ static struct i2c_driver imx500_i2c_driver = {
 	.driver = {
 		.name = "imx500",
 		.of_match_table = imx500_of_match,
+		.dev_groups = imx500_groups,
 	},
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
 	.probe_new = imx500_probe,
@@ -829,6 +1660,8 @@ static struct i2c_driver imx500_i2c_driver = {
 };
 module_i2c_driver(imx500_i2c_driver);
 
+MODULE_FIRMWARE(IMX500_FW_LOADER_NAME);
+MODULE_FIRMWARE(IMX500_FW_MAIN_NAME);
 MODULE_DESCRIPTION("Sony IMX500 sensor driver for NVIDIA Tegra");
 MODULE_AUTHOR("Artur Andrzejczak <andrzejczak.artur@gmail.com>");
 MODULE_LICENSE("GPL");

@@ -6,7 +6,12 @@
 # JetPack 6 or 7. Run on the board, camera in CAM0, then reboot.
 #
 #   sudo ./install.sh
+#   sudo ./install.sh --tensors
 #   sudo ./install.sh --uninstall
+#
+# With --tensors every frame carries the output of the network in the
+# sensor in rows after the image. This needs the firmware files, see the
+# README.
 #
 # Builds the module, merges the overlay onto a copy of the booted device
 # tree and points the default extlinux entry at that copy. The stock tree
@@ -18,10 +23,12 @@ cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "ERROR: run with sudo" >&2; exit 1; }
 
 UNINSTALL=""
+TENSORS=""
 for arg in "$@"; do
 	case "$arg" in
 	--uninstall)	UNINSTALL=1 ;;
-	*)		echo "usage: $0 [--uninstall]" >&2; exit 2 ;;
+	--tensors)	TENSORS=1 ;;
+	*)		echo "usage: $0 [--tensors | --uninstall]" >&2; exit 2 ;;
 	esac
 done
 
@@ -62,6 +69,7 @@ case "$compat" in
 	*p3767*)
 		BOARD=orin
 		DTS=dt/orin/tegra234-p3767-imx500-overlay.dts
+		DTS_TENSORS=dt/orin/tegra234-p3767-imx500-tensors-overlay.dts
 		SENSOR=/bus@0/cam_i2cmux/i2c@0/imx500_a@1a
 		# Without an FDT line the board boots the tree it was flashed
 		# with. Flashing leaves a copy in /boot/dtb. Boards set up another
@@ -158,10 +166,16 @@ if [ -n "$snapshot" ]; then
 	[ "$BASE" = /sys/firmware/fdt ] || printf '%s\n' "$BASE" > "$BASE_SRC"
 fi
 DTBO=$(mktemp --suffix=.dtbo)
-trap 'rm -f "$DTBO"' EXIT
+DTBO_TENSORS=$(mktemp --suffix=.dtbo)
+trap 'rm -f "$DTBO" "$DTBO_TENSORS"' EXIT
 # dtc warns about the graph of an overlay fragment. This is expected.
 dtc -@ -I dts -O dtb -o "$DTBO" "$DTS"
-fdtoverlay -i "$BASE" -o "$OV" "$DTBO"
+if [ -n "$TENSORS" ]; then
+	dtc -@ -I dts -O dtb -o "$DTBO_TENSORS" "$DTS_TENSORS"
+	fdtoverlay -i "$BASE" -o "$OV" "$DTBO" "$DTBO_TENSORS"
+else
+	fdtoverlay -i "$BASE" -o "$OV" "$DTBO"
+fi
 
 echo "== install kernel module =="
 make -C driver install
@@ -235,8 +249,16 @@ if grep -q "^# R39 " /etc/nv_tegra_release; then
 fi
 
 echo
+height=1520
+if [ -n "$TENSORS" ]; then
+	height=1776
+	for f in imx500_loader.fpk imx500_firmware.fpk imx500_network.rpk; do
+		[ -e "/lib/firmware/$f" ] ||
+			echo "WARNING: /lib/firmware/$f is missing, see the README"
+	done
+fi
 echo "Installed ($BOARD). Reboot, then test with:"
-echo "  v4l2-ctl -d /dev/video0 --set-fmt-video=width=2016,height=1520,pixelformat=RG10 \\"
+echo "  v4l2-ctl -d /dev/video0 --set-fmt-video=width=2016,height=$height,pixelformat=RG10 \\"
 echo "    --stream-mmap --stream-count=30"
 echo "To uninstall:"
 echo "  sudo ./install.sh --uninstall && sudo reboot"

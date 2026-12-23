@@ -1,0 +1,33 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ *
+ * Modes with tensor lines for the Sony IMX500. Applied on top of
+ * tegra234-p3767-imx500-overlay.dts.
+ *
+ * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+ *
+ * Rows above the image height carry the output of the network in the
+ * sensor: 128 rows in the 4032 wide mode, 256 rows in the 2016 wide mode.
+ * The driver takes the number of rows from active_h. The highest frame
+ * rate leaves the blanking the sensor needs for inference.
+ */
+
+/ {
+	fragment@0 {
+		target-path = "/bus@0/cam_i2cmux/i2c@0/imx500_a@1a";
+		__overlay__ {
+			mode0 {
+				active_h = "3168";
+				max_framerate = "10000000";
+			};
+
+			mode1 {
+				active_h = "1776";
+				max_framerate = "30000000";
+			};
+		};
+	};
+};
