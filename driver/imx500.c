@@ -41,6 +41,7 @@
 #include <linux/workqueue.h>
 
 #include <media/tegra_v4l2_camera.h>
+#include <media/v4l2-ctrls.h>
 #include <media/tegracam_core.h>
 
 #include "imx500_dnn_tbls.h"
@@ -57,6 +58,10 @@
 #define IMX500_REG_ANALOG_GAIN		0x0204
 #define IMX500_REG_DIGITAL_GAIN		0x020e
 #define IMX500_REG_FRAME_LENGTH		0x0340
+#define IMX500_REG_DIG_CROP_X_OFFSET	0x0408
+#define IMX500_REG_DIG_CROP_WIDTH	0x040c
+#define IMX500_REG_TEST_PATTERN		0x0600
+#define IMX500_REG_TEST_COLOUR(n)	(0x0602 + 2 * (n))	/* R, Gr, B, Gb */
 #define IMX500_REG_LONG_EXP_CIT_SHIFT	0x3100
 #define IMX500_REG_LONG_EXP_SHIFT	0x3210
 #define IMX500_REG_IMAGE_ONLY_MODE	0xa700
@@ -152,13 +157,25 @@ enum imx500_dd_channel {
 #define IMX500_ANA_GAIN_MAX		978
 #define IMX500_DGTL_GAIN_UNITY		0x0100
 #define IMX500_DGTL_GAIN_MAX		0x0fff
+/* 12 bits. A 10-bit mode sends the upper 10. */
+#define IMX500_TEST_COLOUR_MAX		0x0fff
 
 static const struct imx500_timing {
 	u32 line_length;
 	u32 height;
+	u32 width;	/* before the digital crop */
 } imx500_timings[] = {
-	[IMX500_MODE_4032x3040] = { 17900, 3040 },
-	[IMX500_MODE_2016x1520] = { 9398, 1520 },
+	[IMX500_MODE_4032x3040] = { 17900, 3040, 4056 },
+	[IMX500_MODE_2016x1520] = { 9398, 1520, 2028 },
+};
+
+/* The index is the value of the test pattern register. */
+static const char * const imx500_test_pattern_menu[] = {
+	"Disabled",
+	"Solid Colour",
+	"Eight Vertical Colour Bars",
+	"Colour Bars With Fade to Grey",
+	"Pseudorandom Sequence (PN9)",
 };
 
 /* RP2040 on the camera module */
@@ -237,6 +254,13 @@ struct imx500 {
 	unsigned int			long_exp_shift;
 	s64				exposure;
 	bool				streaming;
+	/*
+	 * Held for the test pattern registers. A control writes them while
+	 * in_use is set, a stream start writes them and sets in_use.
+	 */
+	struct mutex			ctrl_lock;
+	u32				test_pattern;
+	u32				test_colour[4];
 	/* lines after the image in each mode, from active_h */
 	u32				tensor_lines[ARRAY_SIZE(imx500_frmfmt)];
 	bool				tensor_modes;
@@ -843,18 +867,25 @@ static int imx500_power_on(struct camera_common_data *s_data)
 	return 0;
 }
 
+static void imx500_clear_in_use(struct imx500 *priv)
+{
+	mutex_lock(&priv->ctrl_lock);
+	priv->in_use = false;
+	mutex_unlock(&priv->ctrl_lock);
+}
+
 static int imx500_power_off(struct camera_common_data *s_data)
 {
 	struct imx500 *priv = s_data->priv;
 
 	mutex_lock(&priv->lock);
+	imx500_clear_in_use(priv);
 	/*
 	 * Reset clears the firmware. A sensor with firmware stays in standby
 	 * between streams.
 	 */
 	if (!priv->fw_loaded)
 		imx500_sensor_off(priv);
-	priv->in_use = false;
 	priv->streaming = false;
 	priv->frame_length = 0;
 	priv->long_exp_shift = 0;
@@ -921,6 +952,56 @@ static int imx500_check_pixel_phase(struct camera_common_data *s_data)
 
 	return 0;
 }
+
+/*
+ * With the crop of a mode the colour bars move to the right from line to
+ * line, by 12 pixels at 4032 of 4056. They are vertical with the whole line
+ * as the crop window. The output size still cuts the line to the mode.
+ */
+static int imx500_set_test_pattern(struct imx500 *priv)
+{
+	struct camera_common_data *s_data = priv->s_data;
+	u32 line = imx500_timings[s_data->mode].width;
+	u32 width = priv->frmfmt[s_data->mode].size.width;
+	bool on = priv->test_pattern;
+	const struct imx500_reg regs[] = {
+		{ IMX500_REG_DIG_CROP_X_OFFSET, 2,
+		  on ? 0 : (line - width) / 2 },
+		{ IMX500_REG_DIG_CROP_WIDTH, 2, on ? line : width },
+		{ IMX500_REG_TEST_COLOUR(0), 2, priv->test_colour[0] },
+		{ IMX500_REG_TEST_COLOUR(1), 2, priv->test_colour[1] },
+		{ IMX500_REG_TEST_COLOUR(2), 2, priv->test_colour[2] },
+		{ IMX500_REG_TEST_COLOUR(3), 2, priv->test_colour[3] },
+		{ IMX500_REG_TEST_PATTERN, 2, priv->test_pattern },
+	};
+
+	return imx500_write_regs(s_data, regs, ARRAY_SIZE(regs));
+}
+
+static int imx500_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct tegracam_ctrl_handler *hdl =
+		container_of(ctrl->handler, struct tegracam_ctrl_handler,
+			     ctrl_handler);
+	struct imx500 *priv = tegracam_get_privdata(hdl->tc_dev);
+	int err = 0;
+
+	mutex_lock(&priv->ctrl_lock);
+	if (ctrl->id == V4L2_CID_TEST_PATTERN)
+		priv->test_pattern = ctrl->val;
+	else
+		priv->test_colour[ctrl->id - V4L2_CID_TEST_PATTERN_RED] =
+			ctrl->val;
+	if (priv->in_use)
+		err = imx500_set_test_pattern(priv);
+	mutex_unlock(&priv->ctrl_lock);
+
+	return err;
+}
+
+static const struct v4l2_ctrl_ops imx500_v4l2_ctrl_ops = {
+	.s_ctrl = imx500_s_ctrl,
+};
 
 /*
  * tegracam applies stored controls after set_mode only with override_enable
@@ -1458,8 +1539,12 @@ static int imx500_set_mode(struct tegracam_device *tc_dev)
 				       imx500_orientation(s_data));
 	if (!err)
 		err = imx500_apply_ctrls(tc_dev);
-	if (!err)
-		priv->in_use = true;
+	if (!err) {
+		mutex_lock(&priv->ctrl_lock);
+		err = imx500_set_test_pattern(priv);
+		priv->in_use = !err;
+		mutex_unlock(&priv->ctrl_lock);
+	}
 out:
 	mutex_unlock(&priv->lock);
 
@@ -1475,7 +1560,7 @@ static int imx500_start_streaming(struct tegracam_device *tc_dev)
 	if (!err)
 		priv->streaming = true;
 	else
-		priv->in_use = false;
+		imx500_clear_in_use(priv);
 
 	return err;
 }
@@ -1487,7 +1572,7 @@ static int imx500_stop_streaming(struct tegracam_device *tc_dev)
 
 	priv->streaming = false;
 	err = imx500_write_table(priv, imx500_stop_stream);
-	priv->in_use = false;
+	imx500_clear_in_use(priv);
 
 	return err;
 }
@@ -1628,8 +1713,40 @@ static int imx500_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 	return 0;
 }
 
+/*
+ * tegracam has no test pattern control. It creates its control handler and
+ * registers the subdevice in one call, and the VI copies the control list
+ * once the subdevice is bound. The standard controls are added in between.
+ */
+static int imx500_registered(struct v4l2_subdev *sd)
+{
+	struct camera_common_data *s_data =
+		container_of(sd, struct camera_common_data, subdev);
+	struct v4l2_ctrl_handler *hdl = sd->ctrl_handler;
+	struct imx500 *priv = s_data->priv;
+	unsigned int i;
+
+	if (v4l2_ctrl_find(hdl, V4L2_CID_TEST_PATTERN))
+		return 0;
+
+	v4l2_ctrl_new_std_menu_items(hdl, &imx500_v4l2_ctrl_ops,
+				     V4L2_CID_TEST_PATTERN,
+				     ARRAY_SIZE(imx500_test_pattern_menu) - 1,
+				     0, 0, imx500_test_pattern_menu);
+	for (i = 0; i < ARRAY_SIZE(priv->test_colour); i++) {
+		priv->test_colour[i] = IMX500_TEST_COLOUR_MAX;
+		v4l2_ctrl_new_std(hdl, &imx500_v4l2_ctrl_ops,
+				  V4L2_CID_TEST_PATTERN_RED + i, 0,
+				  IMX500_TEST_COLOUR_MAX, 1,
+				  IMX500_TEST_COLOUR_MAX);
+	}
+
+	return hdl->error;
+}
+
 static const struct v4l2_subdev_internal_ops imx500_subdev_internal_ops = {
 	.open = imx500_open,
+	.registered = imx500_registered,
 };
 
 static void imx500_ctrl_to_default(struct tegracam_device *tc_dev, u32 cid)
@@ -1719,6 +1836,7 @@ static int imx500_probe(struct i2c_client *client)
 	if (!priv)
 		return -ENOMEM;
 	mutex_init(&priv->lock);
+	mutex_init(&priv->ctrl_lock);
 	spin_lock_init(&priv->name_lock);
 	INIT_WORK(&priv->load_work, imx500_load_work);
 
