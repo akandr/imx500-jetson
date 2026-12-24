@@ -316,6 +316,8 @@ struct imx500 {
 	struct work_struct		load_work;
 	/* NULL without MD5 in the kernel, data then goes around the cache */
 	struct crypto_shash		*md5;
+	/* blocks the RP2040 did not hold, counted from the start of a load */
+	u32				i2c_blocks;
 	bool				removing;
 	bool				powered;
 	bool				in_use;
@@ -448,7 +450,8 @@ static int imx500_bridge_block_hash(struct imx500 *priv, const u8 *data,
 /*
  * Fill the RP2040's buffer with a block. The RP2040 takes it from its flash
  * when it holds a block with this MD5. Any other block goes over I2C, at
- * 31 kB/s on a 400 kHz bus, and the RP2040 saves it to the flash.
+ * 31 kB/s on a 400 kHz bus, and the RP2040 saves it to the flash. The flash
+ * has room for 1536 blocks, and a saved block replaces a random one.
  */
 static int imx500_bridge_load_block(struct imx500 *priv, u8 *buf,
 				    const u8 *data, size_t len, u8 *digest)
@@ -480,6 +483,8 @@ static int imx500_bridge_load_block(struct imx500 *priv, u8 *buf,
 		return err;
 	if (memcmp(info + RP2040_INFO_MD5, digest, MD5_DIGEST_SIZE))
 		return -EREMOTEIO;
+
+	priv->i2c_blocks++;
 
 	return imx500_bridge_cmd(priv, RP2040_CMD_SAVE_CACHE, 0, 0);
 }
@@ -1491,6 +1496,7 @@ static int imx500_load_network(struct imx500 *priv, const char *name)
 
 	dev_info(dev, "loading %s, %zu kB\n", name, valid / 1000);
 	start = ktime_get();
+	priv->i2c_blocks = 0;
 	priv->nw_loaded = false;
 	imx500_set_nw_name(priv, "");
 
@@ -1509,8 +1515,12 @@ static int imx500_load_network(struct imx500 *priv, const char *name)
 		goto out;
 	}
 
-	dev_info(dev, "network loaded in %lld ms\n",
-		 ktime_ms_delta(ktime_get(), start));
+	if (priv->md5)
+		dev_info(dev, "network loaded in %lld ms, %u blocks over I2C\n",
+			 ktime_ms_delta(ktime_get(), start), priv->i2c_blocks);
+	else
+		dev_info(dev, "network loaded in %lld ms\n",
+			 ktime_ms_delta(ktime_get(), start));
 	priv->nw_lines[0] = lines[0];
 	priv->nw_lines[1] = lines[1];
 	priv->nw_outputs = imx500_nw_outputs(fw->data + valid, fw->size - valid);
