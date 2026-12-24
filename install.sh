@@ -3,15 +3,14 @@
 # Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
 #
 # Installer for the IMX500 driver on a Jetson Orin Nano/NX devkit with
-# JetPack 6 or 7. Run on the board, camera in CAM0, then reboot.
+# JetPack 6 or 7. Run on the board, then reboot.
 #
-#   sudo ./install.sh
-#   sudo ./install.sh --tensors
+#   sudo ./install.sh [--cam1] [--tensors]
 #   sudo ./install.sh --uninstall
 #
-# With --tensors every frame carries the output of the network in the
-# sensor in rows after the image. This needs the firmware files, see the
-# README.
+# The camera is expected in CAM0, or in CAM1 with --cam1. With --tensors
+# every frame carries the output of the network in the sensor in rows
+# after the image. This needs the firmware files, see the README.
 #
 # Builds the module, merges the overlay onto a copy of the booted device
 # tree and points the default extlinux entry at that copy. The stock tree
@@ -24,11 +23,13 @@ cd "$(dirname "$0")"
 
 UNINSTALL=""
 TENSORS=""
+CAM=""
 for arg in "$@"; do
 	case "$arg" in
 	--uninstall)	UNINSTALL=1 ;;
 	--tensors)	TENSORS=1 ;;
-	*)		echo "usage: $0 [--tensors | --uninstall]" >&2; exit 2 ;;
+	--cam1)		CAM=cam1- ;;
+	*)		echo "usage: $0 [--cam1] [--tensors] | --uninstall" >&2; exit 2 ;;
 	esac
 done
 
@@ -68,9 +69,8 @@ BOOT_DTB=$(awk -v want="$LABEL" -v ov="$OV" "$entry_awk"'
 case "$compat" in
 	*p3767*)
 		BOARD=orin
-		DTS=dt/orin/tegra234-p3767-imx500-overlay.dts
+		DTS=dt/orin/tegra234-p3767-imx500-${CAM}overlay.dts
 		DTS_TENSORS=dt/orin/tegra234-p3767-imx500-tensors-overlay.dts
-		SENSOR=/bus@0/cam_i2cmux/i2c@0/imx500_a@1a
 		# Without an FDT line the board boots the tree it was flashed
 		# with. Flashing leaves a copy in /boot/dtb. Boards set up another
 		# way fall back to the running tree.
@@ -227,6 +227,7 @@ grep -qF "$OV" "$EXT" || { echo "ERROR: could not add FDT entry to $EXT" >&2; ex
 if grep -q "^# R39 " /etc/nv_tegra_release; then
 	echo "== Argus tuning file =="
 	if [ -r "$NITO_DIR/imx477.nito" ]; then
+		SENSOR=$(fdtget -t s "$OV" /__symbols__ imx500_cam)
 		modes=()
 		for m in $(fdtget -l "$OV" "$SENSOR" | grep '^mode[0-9]' | sort -V); do
 			w=$(fdtget -t s "$OV" "$SENSOR/$m" active_w)

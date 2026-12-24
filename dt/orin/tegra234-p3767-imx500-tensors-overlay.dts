@@ -4,8 +4,8 @@
 /*
  * SPDX-License-Identifier: GPL-2.0
  *
- * Modes with tensor lines for the Sony IMX500. Applied on top of
- * tegra234-p3767-imx500-overlay.dts.
+ * Modes with tensor lines for the Sony IMX500. Applied after the overlay
+ * of the camera connector, which carries the imx500_cam label.
  *
  * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
  *
@@ -15,19 +15,14 @@
  * rate leaves the blanking the sensor needs for inference.
  */
 
-/ {
-	fragment@0 {
-		target-path = "/bus@0/cam_i2cmux/i2c@0/imx500_a@1a";
-		__overlay__ {
-			mode0 {
-				active_h = "3168";
-				max_framerate = "10000000";
-			};
+&imx500_cam {
+	mode0 {
+		active_h = "3168";
+		max_framerate = "10000000";
+	};
 
-			mode1 {
-				active_h = "1776";
-				max_framerate = "30000000";
-			};
-		};
+	mode1 {
+		active_h = "1776";
+		max_framerate = "30000000";
 	};
 };

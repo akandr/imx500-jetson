@@ -10,8 +10,9 @@ output of the network in lines after the image.
 
 ## Status
 
-Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768) with one camera
-in CAM0. Other Jetson boards are not supported yet.
+Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768) with one camera.
+The table is for a camera in CAM0. In CAM1 the tensor overlay was tested
+on JetPack 7.2. Other Jetson boards are not supported yet.
 
 | JetPack | L4T | Kernel | Raw V4L2 | Argus | Neural network |
 |---|---|---|---|---|---|
@@ -33,8 +34,8 @@ Part of a 4032x3040 frame converted with `tools/raw2png.py`.
 
 ## Install
 
-Connect the camera to CAM0 with a 22-pin, 0.5 mm pitch camera ribbon.
-On the board:
+Connect the camera to CAM0 or CAM1 with a 22-pin, 0.5 mm pitch camera
+ribbon. On the board:
 
 ```
 git clone https://github.com/akandr/imx500-jetson
@@ -42,6 +43,9 @@ cd imx500-jetson
 sudo ./install.sh
 sudo reboot
 ```
+
+For a camera in CAM1 run `sudo ./install.sh --cam1`. The option can be
+combined with `--tensors` from the section on the neural network.
 
 The installer builds the module, merges the device-tree overlay onto a
 copy of the tree the board boots, and points the default entry of
@@ -428,7 +432,8 @@ it took 6 ms.
 - Auto exposure needs the firmware and a mode with tensor lines.
   Elsewhere exposure and gain are manual. Auto exposure and the white
   balance of the network input switch together.
-- One camera, in CAM0.
+- One camera at a time. In CAM1 only the tensor overlay on JetPack 7.2
+  was tested.
 
 ## Origin and license
 

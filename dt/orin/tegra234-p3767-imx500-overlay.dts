@@ -12,10 +12,6 @@
  * The camera graph follows NVIDIA's overlay for the same connector:
  *   tegra234-p3767-camera-p3768-imx219-A
  *   Copyright (c) 2022-2023, NVIDIA CORPORATION & AFFILIATES
- *
- * pix_clk_hz is the CSI-2 link rate, 888 Mb/s on each of two lanes at 10
- * bits a pixel, and line_length is the line period at that rate. The
- * driver takes exposure and frame timing from the sensor's own clock.
  */
 
 / {
@@ -128,7 +124,7 @@
 						#address-cells = <1>;
 						#size-cells = <0>;
 
-						imx500_a@1a {
+						imx500_cam: imx500_a@1a {
 							compatible = "sony,imx500";
 							reg = <0x1a>;
 
@@ -143,172 +139,7 @@
 							/* CAM0_PWDN */
 							enable-gpios = <&gpio 0x3e 0>;
 
-							mode0 { /* IMX500_MODE_4032x3040 */
-								mclk_khz = "24000";
-								num_lanes = "2";
-								tegra_sinterface = "serial_b";
-								lane_polarity = "6";
-								phy_mode = "DPHY";
-								discontinuous_clk = "yes";
-								dpcm_enable = "false";
-								cil_settletime = "0";
-
-								active_w = "4032";
-								active_h = "3040";
-								mode_type = "bayer";
-								pixel_phase = "rggb";
-								csi_pixel_bit_depth = "10";
-								readout_orientation = "0";
-								line_length = "4273";
-								inherent_gain = "1";
-								mclk_multiplier = "7.4";
-								pix_clk_hz = "177600000";
-
-								gain_factor = "16";
-								framerate_factor = "1000000";
-								exposure_factor = "1000000";
-								min_gain_val = "16";
-								max_gain_val = "5696";
-								step_gain_val = "1";
-								default_gain = "16";
-								min_hdr_ratio = "1";
-								max_hdr_ratio = "1";
-								min_framerate = "500000";
-								max_framerate = "13400000";
-								step_framerate = "1";
-								default_framerate = "10000000";
-								min_exp_time = "193";
-								max_exp_time = "2000000";
-								step_exp_time = "1";
-								default_exp_time = "16666";
-
-								embedded_metadata_height = "2";
-							};
-							mode1 { /* IMX500_MODE_2016x1520 */
-								mclk_khz = "24000";
-								num_lanes = "2";
-								tegra_sinterface = "serial_b";
-								lane_polarity = "6";
-								phy_mode = "DPHY";
-								discontinuous_clk = "yes";
-								dpcm_enable = "false";
-								cil_settletime = "0";
-
-								active_w = "2016";
-								active_h = "1520";
-								mode_type = "bayer";
-								pixel_phase = "rggb";
-								csi_pixel_bit_depth = "10";
-								readout_orientation = "0";
-								line_length = "2243";
-								inherent_gain = "1";
-								mclk_multiplier = "7.4";
-								pix_clk_hz = "177600000";
-
-								gain_factor = "16";
-								framerate_factor = "1000000";
-								exposure_factor = "1000000";
-								min_gain_val = "16";
-								max_gain_val = "5696";
-								step_gain_val = "1";
-								default_gain = "16";
-								min_hdr_ratio = "1";
-								max_hdr_ratio = "1";
-								min_framerate = "500000";
-								max_framerate = "50000000";
-								step_framerate = "1";
-								default_framerate = "30000000";
-								min_exp_time = "102";
-								max_exp_time = "2000000";
-								step_exp_time = "1";
-								default_exp_time = "16666";
-
-								embedded_metadata_height = "2";
-							};
-
-							mode2 { /* IMX500_MODE_3840x2160 */
-								mclk_khz = "24000";
-								num_lanes = "2";
-								tegra_sinterface = "serial_b";
-								lane_polarity = "6";
-								phy_mode = "DPHY";
-								discontinuous_clk = "yes";
-								dpcm_enable = "false";
-								cil_settletime = "0";
-
-								active_w = "3840";
-								active_h = "2160";
-								mode_type = "bayer";
-								pixel_phase = "rggb";
-								csi_pixel_bit_depth = "10";
-								readout_orientation = "0";
-								line_length = "4273";
-								inherent_gain = "1";
-								mclk_multiplier = "7.4";
-								pix_clk_hz = "177600000";
-
-								gain_factor = "16";
-								framerate_factor = "1000000";
-								exposure_factor = "1000000";
-								min_gain_val = "16";
-								max_gain_val = "5696";
-								step_gain_val = "1";
-								default_gain = "16";
-								min_hdr_ratio = "1";
-								max_hdr_ratio = "1";
-								min_framerate = "500000";
-								max_framerate = "18700000";
-								step_framerate = "1";
-								default_framerate = "15000000";
-								min_exp_time = "193";
-								max_exp_time = "2000000";
-								step_exp_time = "1";
-								default_exp_time = "16666";
-
-								embedded_metadata_height = "2";
-							};
-
-							mode3 { /* IMX500_MODE_1920x1080 */
-								mclk_khz = "24000";
-								num_lanes = "2";
-								tegra_sinterface = "serial_b";
-								lane_polarity = "6";
-								phy_mode = "DPHY";
-								discontinuous_clk = "yes";
-								dpcm_enable = "false";
-								cil_settletime = "0";
-
-								active_w = "1920";
-								active_h = "1080";
-								mode_type = "bayer";
-								pixel_phase = "rggb";
-								csi_pixel_bit_depth = "10";
-								readout_orientation = "0";
-								line_length = "2243";
-								inherent_gain = "1";
-								mclk_multiplier = "7.4";
-								pix_clk_hz = "177600000";
-
-								gain_factor = "16";
-								framerate_factor = "1000000";
-								exposure_factor = "1000000";
-								min_gain_val = "16";
-								max_gain_val = "5696";
-								step_gain_val = "1";
-								default_gain = "16";
-								min_hdr_ratio = "1";
-								max_hdr_ratio = "1";
-								min_framerate = "500000";
-								max_framerate = "69000000";
-								step_framerate = "1";
-								default_framerate = "60000000";
-								min_exp_time = "102";
-								max_exp_time = "2000000";
-								step_exp_time = "1";
-								default_exp_time = "16666";
-
-								embedded_metadata_height = "2";
-							};
+							/include/ "imx500-modes.dtsi"
 
 							ports {
 								#address-cells = <1>;
@@ -338,5 +169,28 @@
 				};
 			};
 		};
+	};
+};
+
+/* The CSI-2 interface of CAM0. */
+&imx500_cam {
+	mode0 {
+		tegra_sinterface = "serial_b";
+		lane_polarity = "6";
+	};
+
+	mode1 {
+		tegra_sinterface = "serial_b";
+		lane_polarity = "6";
+	};
+
+	mode2 {
+		tegra_sinterface = "serial_b";
+		lane_polarity = "6";
+	};
+
+	mode3 {
+		tegra_sinterface = "serial_b";
+		lane_polarity = "6";
 	};
 };
