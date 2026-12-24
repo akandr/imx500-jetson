@@ -397,7 +397,9 @@ end of some lines.
 The default frame rates are the highest of the Raspberry Pi driver. That
 driver keeps at least 1117 lines of vertical blanking. In image-only mode
 the sensor works with less, and the highest frame rates of this driver
-leave about 60 lines. They were tested on one camera.
+leave 60 lines. On the one camera tested, frames arrived intact down to
+42 lines in mode 0 and down to 40 lines in mode 1. With two lines less
+the Tegra VI rejected every frame.
 
 A control call on the video device is slow while a stream of mode 0 runs.
 With `v4l2-ctl` on JetPack 7 a read or a write took 0.6 to 1.9 s. In mode 1

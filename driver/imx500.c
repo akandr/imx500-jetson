@@ -147,8 +147,9 @@ enum imx500_dd_channel {
 /*
  * The Raspberry Pi driver keeps at least 1117 lines of vertical blanking
  * and gives no reason. Image-only mode works with less. On the Orin Nano
- * every frame of both modes arrived intact with 40 lines. With 28 lines of
- * the binned mode, 0.35 ms, the Tegra VI rejected every frame.
+ * every frame arrived intact with 42 lines in the modes without binning
+ * and with 40 lines in the binned ones. With two lines less the Tegra VI
+ * rejected every frame.
  */
 #define IMX500_VBLANK_MIN		60
 /*
