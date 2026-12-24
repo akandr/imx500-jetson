@@ -239,7 +239,7 @@ them from there the next time:
 
 | Load | Time |
 |---|---|
-| first load of a file, over I2C | 32 s for each megabyte |
+| first load of a file, over I2C | 32 to 45 s for each megabyte |
 | SSD MobileNet (3962 kB) from the flash | 2.2 to 2.5 s |
 | SqueezeNet (1566 kB) from the flash | 1.0 s |
 | module load with the firmware and SSD MobileNet from the flash | 3.9 s |
@@ -457,8 +457,10 @@ it took 6 ms.
 
 ## Limitations
 
-- The first load of a network file takes 32 s for each megabyte. The
-  number of files the RP2040 keeps in its flash was not measured.
+- The first load of a network file takes 32 to 45 s for each megabyte.
+  The flash of the RP2040 did not hold four files of 11.3 MB together.
+  In a cycle through them each load took 22 to 52 s. Its capacity was
+  not measured.
 - The tensor overlay was tested with ten network files: the eight of the
   table above, `imx500_network_inputtensoronly.rpk` and
   `imx500_network_squeezenet1.0.rpk`. The output tensors were not
