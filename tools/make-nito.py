@@ -21,7 +21,9 @@ header and the last one holds the SHA-256 of all bytes before it. A tuning
 record holds 48 bytes of identifiers and one inner record with the SHA-256
 of its data, the data length and the data. The data of the first tuning
 record has the mode count at offset 0x80, followed by 24 bytes for each
-mode: width, height, 4, bit depth, frame rate as a 32-bit float, 0.
+mode: width, height, 4, bit depth, frame rate as a 32-bit float, 0. The
+list has room for 8 modes. In NVIDIA's files for the IMX219, IMX274 and
+IMX477 the bytes up to offset 0x144 are zero and the next data starts there.
 """
 import argparse
 import glob
@@ -35,6 +37,7 @@ TUNING = bytes.fromhex("e497a7e8")
 TRAILER = bytes.fromhex("29960556")
 MODE_COUNT = 0x80
 MODE_SIZE = 24
+MODE_MAX = 8
 
 
 def records(d):
@@ -79,7 +82,12 @@ def get_modes(d):
 
 def set_modes(d, modes):
     data = tuning(d)[0][1]
-    bits = get_modes(d)[0][3]
+    old = get_modes(d)
+    bits = old[0][3]
+    first = data + MODE_COUNT + 4
+    if len(modes) > MODE_MAX or any(d[first + len(old) * MODE_SIZE:first + MODE_MAX * MODE_SIZE]):
+        sys.exit("no room for %d modes" % len(modes))
+    d[first:first + MODE_MAX * MODE_SIZE] = bytes(MODE_MAX * MODE_SIZE)
     struct.pack_into("<I", d, data + MODE_COUNT, len(modes))
     for i, (w, h, fps) in enumerate(modes):
         struct.pack_into("<4IfI", d, data + MODE_COUNT + 4 + i * MODE_SIZE,
@@ -137,8 +145,6 @@ def main():
     d = bytearray(open(a.src, "rb").read())
     if not sums_ok(d):
         sys.exit("%s: checksum mismatch" % a.src)
-    if len(modes) > len(get_modes(d)):
-        sys.exit("%s has room for %d modes" % (a.src, len(get_modes(d))))
     set_modes(d, modes)
     open(a.dst, "wb").write(d)
     show(a.dst)
