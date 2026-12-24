@@ -25,8 +25,7 @@ in CAM0. Other Jetson boards are not supported yet.
 | 2 | 3840x2160 | 15 fps | 18.7 fps |
 | 3 | 1920x1080, 2x2 binned | 60 fps | 69 fps |
 
-Modes 2 and 3 read the middle 2160 rows of the pixel array. They were
-tested on JetPack 7 only.
+Modes 2 and 3 read the middle 2160 rows of the pixel array.
 
 ![ColorChecker frame](docs/colorchecker.jpg)
 
