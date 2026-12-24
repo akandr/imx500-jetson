@@ -287,10 +287,12 @@ sample. In mode 0 the first 2560 samples of a row carry data.
 The driver sets the CSI data type of the tensor lines to RAW10, and the
 Tegra VI stores them as image lines.
 
-A header marks its tensor as valid in the frames with a new result. The
-output tensors get the rows they need and the input tensor the other rows
-of the mode. In a mode with too few rows for both, the frame holds the
-first rows of the input tensor.
+A header marks its tensor as valid in the frames with a new result and
+carries a count. The input tensor and the output tensors of one inference
+have the same count, and the output can arrive one frame after the input.
+The output tensors get the rows they need and the input tensor the other
+rows of the mode. In a mode with too few rows for both, the frame holds
+the first rows of the input tensor.
 
 `tools/tensors.py` reads the tensors from a raw capture. It saves the
 input tensor as a PNG and the output tensors as a NumPy archive:
@@ -329,6 +331,13 @@ carry a new result.
 | `imx500_network_posenet.rpk` | keypoint maps of 23x31 cells | every frame | every frame |
 | `imx500_network_higherhrnet_coco.rpk` | three tensors of 30x17 values | every sixth frame | every third frame |
 | `imx500_network_deeplabv3plus.rpk` | class map of 320x320 cells | every third frame | every second frame |
+
+The output of two networks was compared with float models that received
+the input tensor of the same inference. The class scores of SqueezeNet
+1.0 follow those of the torchvision model with a correlation of 0.997
+over 360 frames. Each of 574 boxes of EfficientDet Lite0 has a box of the
+same class in the output of the `effdet` model, with a median IoU of
+0.92.
 
 The input tensors of SSD MobileNet and EfficientDet Lite0 fit into the
 tensor lines of both modes. The input tensor of HigherHRNet fits into
@@ -467,8 +476,8 @@ mode 0 runs on JetPack 7, and 6 ms in mode 1.
 ## Limitations
 
 - The first load of a network file takes 32 to 45 s for each megabyte.
-- The output tensors were not compared with a reference. Boxes, skeletons
-  and class areas were checked by eye against the scene.
+- The output of the networks other than SqueezeNet and EfficientDet Lite0
+  was checked by eye against the scene.
 - A network with more than 154 lines of output tensors in mode 1, or more
   than 60 in mode 0, loses frames.
 - Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
