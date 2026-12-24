@@ -10,9 +10,8 @@ output of the network in lines after the image.
 
 ## Status
 
-Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768) with one camera.
-The table is for a camera in CAM0. In CAM1 the tensor overlay was tested
-on JetPack 7.2. Other Jetson boards are not supported yet.
+Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768) with one camera,
+in CAM0 and in CAM1. Other Jetson boards are not supported yet.
 
 | JetPack | L4T | Kernel | Raw V4L2 | Argus | Neural network |
 |---|---|---|---|---|---|
@@ -477,8 +476,7 @@ it took 6 ms.
 - Auto exposure needs the firmware and a mode with tensor lines.
   Elsewhere exposure and gain are manual. Auto exposure and the white
   balance of the network input switch together.
-- One camera at a time. In CAM1 only the tensor overlay on JetPack 7.2
-  was tested.
+- One camera at a time.
 
 ## Origin and license
 
