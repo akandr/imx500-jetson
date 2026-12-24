@@ -3,29 +3,25 @@
 Linux driver for the Sony IMX500 (Raspberry Pi AI Camera) on NVIDIA Jetson.
 
 The driver registers the sensor with NVIDIA's tegracam framework and
-delivers RAW10 Bayer frames through V4L2. By default the sensor runs in
-its image-only mode and needs no firmware files. With the tensor overlay
-the sensor also runs a neural network, and every frame carries the output
-of the network in lines after the image.
+delivers RAW10 Bayer frames through V4L2 and Argus. By default the sensor
+runs in its image-only mode and needs no firmware files. With the tensor
+overlay the sensor also runs a neural network, and every frame carries the
+output of the network in lines after the image.
 
 ## Status
 
-Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768), camera in CAM0.
+Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768) with one camera
+in CAM0. Other Jetson boards are not supported yet.
 
 | JetPack | L4T | Kernel | Raw V4L2 | Argus | Neural network |
 |---|---|---|---|---|---|
-| 6.2.2 | r36.5.0 | 5.15.185 | yes | yes | not tested |
+| 6.2.2 | r36.5.0 | 5.15.185 | yes | yes | yes |
 | 7.2 | r39.2.1 | 6.8.12 | yes | yes | yes |
 
 | Mode | Size | Default frame rate | Highest frame rate |
 |---|---|---|---|
 | 0 | 4032x3040 | 10 fps | 13.4 fps |
 | 1 | 2016x1520, 2x2 binned | 30 fps | 50 fps |
-
-The highest frame rates and exposures above 0.5 s were tested on
-JetPack 7 only.
-
-Other Jetson boards are not supported yet.
 
 ![ColorChecker frame](docs/colorchecker.jpg)
 
@@ -124,6 +120,10 @@ sensor:
 v4l2-ctl -d /dev/video0 --set-ctrl=test_pattern=2
 ```
 
+![Test patterns 2, 3 and 4](docs/test-patterns.png)
+
+Patterns 2, 3 and 4 in mode 0.
+
 `red_pixel_value`, `green_red_pixel_value`, `blue_pixel_value` and
 `green_blue_pixel_value` set the solid colour. They take 12 bits, and the
 sensor sends the upper 10. A colour bar is 506 pixels wide in both modes,
@@ -167,22 +167,16 @@ gst-launch-1.0 nvarguscamerasrc sensor-mode=1 num-buffers=30 ! \
 NVIDIA ships no ISP tuning for the IMX500. The driver uses the tuning of
 the IMX477. Both sensors have 4056x3040 pixels of 1.55 um.
 
-On JetPack 6 the overlay names the IMX477 module in its `badge` property
-and Argus applies that tuning. With a badge Argus does not know, the image
-has a raised black level and weak colour.
-
-On JetPack 7 the tuning comes from a NITO file. Argus picks a set in it by
-the size and the highest frame rate of the sensor mode, and the IMX477
-file lists 3840x2160 and 1920x1080 only. The installer runs
-`tools/make-nito.py`. The tool copies the IMX477 file of the board to
-`/var/nvidia/nvcam/settings/imx500.nito` and replaces the mode list with
+On JetPack 6 the overlay selects that tuning with its `badge` property.
+On JetPack 7 the installer runs `tools/make-nito.py`. The tool copies the
+IMX477 tuning file of the board to
+`/var/nvidia/nvcam/settings/imx500.nito` and replaces its mode list with
 the modes of this driver. The installer then adds a drop-in that sets
 `NVCAMERA_NITO_PATH` for `nvargus-daemon`. The variable applies to every
-camera Argus opens. The file depends on the modes in the overlay, and the
-installer writes it again on every run.
+camera Argus opens.
 
-A `camera_overrides.isp` in `/var/nvidia/nvcam/settings` is applied to
-every sensor. Argus does not start with one written for another sensor.
+Argus does not start with a `camera_overrides.isp` in
+`/var/nvidia/nvcam/settings` that was written for another sensor.
 
 ## Neural network
 
@@ -235,15 +229,20 @@ them from there the next time:
 | Load | Time |
 |---|---|
 | first load of a file, over I2C | 32 s for each megabyte |
-| SSD MobileNet (3962 kB), from the flash | 2.2 s |
-| SqueezeNet (1566 kB), from the flash | 1.0 s |
-| module load to a loaded SSD MobileNet, firmware included, from the flash | 3.9 s |
+| SSD MobileNet (3962 kB) from the flash | 2.2 to 2.5 s |
+| SqueezeNet (1566 kB) from the flash | 1.0 s |
+| module load with the firmware and SSD MobileNet from the flash | 3.9 s |
 
 The cache needs MD5 in the kernel (`CONFIG_CRYPTO_MD5`). Without it every
 load goes over I2C.
 
 A reset clears the firmware. A sensor with firmware stays in standby
 between streams and is reset when the driver is removed.
+
+A stream start in a mode with tensor lines fails when no network is
+loaded. On JetPack 7 the next stream can then deliver no frames, and the
+one after it works. A reboot after copying the firmware files avoids
+this.
 
 ### Frame layout
 
@@ -256,6 +255,10 @@ sample. In mode 0 the first 2560 samples of a row carry data.
 | next | input tensor: a header row, then the image the network received |
 | next | output tensors: a header row, then each tensor from a new row |
 | last | PQ line |
+
+The Tegra VI accepts lines of a second CSI data type before the image
+only. The driver sets the data type of the tensor lines to RAW10, and the
+VI stores them as image lines.
 
 A header marks its tensor as valid in the frames with a new result. The
 driver leaves the input tensor out when a mode has too few lines for both.
@@ -287,20 +290,44 @@ they are 100 boxes, their scores, their class numbers and a count.
 With the SSD MobileNet file every second frame carries a new result at
 30 fps in mode 1, and every frame at 10 fps in mode 0.
 
+### Auto exposure
+
+With the firmware loaded the sensor can set exposure and gain by itself.
+`auto_exposure=0` selects auto mode. Manual mode, `auto_exposure=1`, is
+the default.
+
+```
+v4l2-ctl -d /dev/video0 --set-ctrl=auto_exposure=0
+```
+
+In auto mode the `exposure` and `gain` controls have no effect on the
+image. Their values apply again in manual mode. The driver limits the
+exposure of the sensor to the frame period, and the frame rate stays as
+set.
+
+`auto_exposure_bias` moves the target in steps of 1/3 EV. Entry 6 of its
+menu is 0 EV, entry 0 is -2 EV and entry 12 is +2 EV. After a step of
+1 EV the image settled in 0.7 s at 30 fps.
+
+Argus controls exposure and gain itself and needs manual mode.
+
 ### Network input
 
-The network receives the whole image, scaled by the sensor. The sensor
-does not balance the colours of this image by itself. The module
-parameters `wb_red` and `wb_blue` set the gains of red and blue against
-green, in units of 1/256. The defaults 534 and 428 are the gains for
-4500 K in the IMX500 tuning file of Raspberry Pi's libcamera. A new value
-applies from the next stream start.
+The network receives the whole image, scaled by the sensor. Exposure and
+gain act on this image as well. The raw image carries no white balance.
+
+In manual mode the module parameters `wb_red` and `wb_blue` set the gains
+of red and blue against green for the network input, in units of 1/256.
+The defaults 534 and 428 are the gains for 4500 K in the IMX500 tuning
+file of Raspberry Pi's libcamera. A new value applies from the next
+stream start.
 
 ```
 echo 620 | sudo tee /sys/module/imx500/parameters/wb_red
 ```
 
-Exposure and analogue gain act on the network input as well.
+In auto mode the sensor balances the colours of the network input, and
+the two parameters are unused.
 
 Argus delivers the frames of both tensor modes. The ISP treats the tensor
 lines as image lines.
@@ -328,21 +355,20 @@ sudo tests/capture-check.sh
 ```
 
 The script measures the frame rate of both modes at the default, the
-highest and the lowest setting and checks that no frame is missing. At the
-highest frame rate it compares a frame of the sensor's solid-colour test
-pattern with the programmed values, pixel for pixel. It switches a running
-stream to the colour bars and checks that they are vertical. It reads the
-sensor temperature and fails on any VI error in the kernel log. Where the
-Argus GStreamer source is installed it also counts the frames Argus
-delivers in each mode. With the tensor overlay it tests up to the default
-frame rate and counts the frames with valid output tensors.
+highest and the lowest setting and checks that no frame is missing. It
+compares a frame of the solid-colour test pattern with the programmed
+values, pixel for pixel, and checks that the colour bars are vertical. It
+reads the sensor temperature, counts the frames Argus delivers where
+Argus is installed, and fails on any VI error in the kernel log. With the
+tensor overlay it also counts the frames with valid output tensors and
+checks the auto exposure.
 
 ## Notes
 
 The camera module carries an RP2040 on the sensor's I2C bus, at address
-0x40. It controls the sensor's reset and clock enable. The driver sends
-the GPIO commands to the RP2040 itself, so no separate bridge driver is
-needed.
+0x40. It controls the reset and the clock of the sensor and passes the
+firmware to it. The driver sends the commands to the RP2040 itself, and
+no separate bridge driver is needed.
 
 Both modes are cropped from the sensor's native 4056 and 2028 pixel
 widths to a multiple of 32. At the native widths the Tegra VI drops the
@@ -353,45 +379,24 @@ driver keeps at least 1117 lines of vertical blanking. In image-only mode
 the sensor works with less, and the highest frame rates of this driver
 leave about 60 lines. They were tested on one camera.
 
-tegra-capture-vi accepts lines of a second CSI data type before the image
-only. The sensor sends its tensor lines after the image. The driver sets
-their data type to RAW10, and the VI stores them as image lines.
-
-tegra-capture-vi waits 2.5 s for the first frame of a stream. On
-JetPack 7 it drops every later frame once that time has passed. A load
-takes longer, so the driver loads at probe and on a write to `network`,
-never at a stream start.
-
-tegra-capture-vi does not take its queued buffers back when the power-on
-callback of a sensor driver fails. vb2 frees them, and the next stream
-writes to freed memory. One such failure ended in a kernel panic on
-JetPack 7. The power-on callback of this driver returns no error. A
-failure is reported by the first register write of the stream start.
-
-A stream start in a mode with tensor lines fails when no network is
-loaded. After a failed stream start tegra-capture-vi on JetPack 7 leaves
-the CSI receiver started, and the next stream start logs a warning from
-the V4L2 core. When a firmware load has reset the sensor in between, that
-stream delivers no frames and the one after it works. A reboot after
-copying the firmware files avoids this.
-
 A control call on the video device is slow while a stream of mode 0 runs.
 With `v4l2-ctl` on JetPack 7 a read or a write took 0.6 to 1.9 s. In mode 1
 it took 6 ms.
 
 ## Limitations
 
-- The firmware and network files are not part of this repository.
 - The first load of a network file takes 32 s for each megabyte. The
   number of files the RP2040 keeps in its flash was not measured.
-- The tensor overlay was tested on JetPack 7 only, with three network
-  files: `imx500_network_inputtensoronly.rpk`,
+- The tensor overlay was tested with three network files:
+  `imx500_network_inputtensoronly.rpk`,
   `imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk` and
-  `imx500_network_squeezenet1.0.rpk`.
+  `imx500_network_squeezenet1.0.rpk`. The output tensors were not
+  compared with a reference.
 - Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
   the IMX500.
-- Exposure, gain and white balance are manual. The sensor's own automatic
-  exposure and white balance are not supported.
+- Auto exposure needs the firmware. In image-only mode exposure and gain
+  are manual. Auto exposure and the white balance of the network input
+  switch together.
 - One camera, in CAM0.
 
 ## Origin and license
@@ -418,10 +423,12 @@ following work:
   [Raspberry Pi's libcamera](https://github.com/raspberrypi/libcamera/tree/next/src/ipa/rpi/cam_helper/imx500_tensor_parser),
   Copyright (C) 2024 Raspberry Pi Ltd, BSD-2-Clause. The default white
   balance gains come from the tuning file `imx500.json` in the same tree.
-- The address and range of the temperature register are documented in
+- The temperature register and the auto exposure registers with their
+  units are documented in
   [`libcamera_image_sensor_register.h`](https://github.com/SonySemiconductorSolutions/senscord-rpicam-imx500/blob/main/public/component/libcamera_image/src/libcamera_image_sensor_register.h)
-  of Sony's senscord-rpicam-imx500, Copyright 2023 Sony Semiconductor
-  Solutions Corporation, Apache-2.0. No code is taken from it.
+  and `rpicam_app_adapter.cpp` of Sony's senscord-rpicam-imx500,
+  Copyright 2023 Sony Semiconductor Solutions Corporation, Apache-2.0. No
+  code is taken from it.
 - The tegracam glue follows NVIDIA's `imx219.c` sensor driver, and the
   device-tree overlay follows NVIDIA's
   `tegra234-p3767-camera-p3768-imx219-A` overlay. Both are from Jetson
