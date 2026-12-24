@@ -16,8 +16,9 @@
 # log. Where the Argus GStreamer source is installed it also counts the
 # frames Argus delivers in each mode. --raw-only skips that part.
 #
-# With the tensors overlay the frame rate stops at the default, and the
-# test also counts the frames with valid output tensors.
+# With the tensors overlay the frame rate stops at the default. The test
+# also counts the frames with valid output tensors and checks that the
+# sensor's auto exposure holds the image level and the frame rate.
 #
 # Needs v4l2-ctl and python3 with numpy.
 set -uo pipefail
@@ -56,7 +57,7 @@ restore() {
 
 	def=$(v4l2-ctl -d "$DEV" -l | sed -n 's/.*frame_rate.* default=\([0-9]*\).*/\1/p')
 	v4l2-ctl -d "$DEV" --set-ctrl=bypass_mode=0,override_enable=0${def:+,frame_rate=$def}
-	v4l2-ctl -d "$DEV" --set-ctrl=test_pattern=0
+	v4l2-ctl -d "$DEV" --set-ctrl=test_pattern=0${TENSORS:+,auto_exposure=1}
 	rm -rf "$TMP"
 }
 
@@ -122,7 +123,7 @@ set_rate() {
 	fi
 }
 
-# check_rate <width> <height> <frame rate or "default"> <fps expected> <frames>
+# check_rate <width> <height> <frame rate or "default"> <fps expected> <frames> [note]
 check_rate() {
 	local w=$1 h=$2 fps=$4 got missing
 
@@ -136,7 +137,7 @@ check_rate() {
 	elif [ "$missing" != 0 ]; then
 		fail "${w}x${h} at $got fps: $missing frames missing"
 	else
-		echo "ok:   ${w}x${h} at $got fps"
+		echo "ok:   ${w}x${h} at $got fps${6:-}"
 	fi
 }
 
@@ -199,6 +200,46 @@ check_tensors() {
 	fi
 }
 
+cat > "$TMP/mean.py" <<'PY'
+import sys
+import numpy as np
+
+w, h = int(sys.argv[2]), int(sys.argv[3])
+a = np.fromfile(sys.argv[1], dtype="<u2").reshape(h, w)
+print(f"{(a[:{4032: 3040, 2016: 1520}[w]] >> 6).mean() - 64:.1f}")
+PY
+
+# mean_at <width> <height> <auto_exposure> <exposure in us> <frames to skip>
+mean_at() {
+	v4l2-ctl -d "$DEV" --set-ctrl=auto_exposure="$3",exposure="$4"
+	timeout 60 v4l2-ctl -d "$DEV" --stream-mmap --stream-skip="$5" \
+		--stream-count=1 --stream-to="$TMP/frame.raw" >/dev/null 2>&1
+	python3 "$TMP/mean.py" "$TMP/frame.raw" "$1" "$2"
+}
+
+# In auto mode the sensor sets the exposure, and the exposure control has no
+# effect on the image. The scene has to show a longer exposure.
+# check_auto <width> <height> <fps> <frames>
+check_auto() {
+	local w=$1 h=$2 m1 m2 a1 a2
+
+	set_rate "$w" "$h" default
+	v4l2-ctl -d "$DEV" --set-ctrl=gain=16
+	m1=$(mean_at "$w" "$h" 1 2000 3)
+	m2=$(mean_at "$w" "$h" 1 20000 3)
+	a1=$(mean_at "$w" "$h" 0 2000 "$4")
+	a2=$(mean_at "$w" "$h" 0 20000 "$4")
+	if ! python3 -c "import sys; sys.exit(not $m2 > 2 * $m1 > 2)" 2>/dev/null; then
+		echo "skip: ${w}x${h} auto exposure, the scene is too dark"
+	elif python3 -c "import sys; sys.exit(abs($a1 / $a2 - 1) > 0.15)" 2>/dev/null; then
+		echo "ok:   ${w}x${h} auto exposure holds $a1 and $a2, manual gives $m1 and $m2"
+	else
+		fail "${w}x${h} auto exposure: $a1 and $a2 at two settings of the exposure control"
+	fi
+	check_rate "$w" "$h" default "$3" "$4" " with auto exposure"
+	v4l2-ctl -d "$DEV" --set-ctrl=auto_exposure=1
+}
+
 # The buffers that reach the sink are counted. gst-launch exits with 0 when
 # Argus finds no camera.
 # check_argus <mode> <width> <height> <fps>
@@ -230,6 +271,7 @@ if [ -z "$TENSORS" ]; then
 else
 	check_pattern 4032 "$H0" default 60
 	check_tensors 4032 "$H0" 6
+	check_auto    4032 "$H0" 10 30
 fi
 check_rate    4032 "$H0" 500000   0.5  4
 check_rate    2016 "$H1" default  30   120
@@ -239,6 +281,7 @@ if [ -z "$TENSORS" ]; then
 else
 	check_pattern 2016 "$H1" default 180
 	check_tensors 2016 "$H1" 20
+	check_auto    2016 "$H1" 30 60
 fi
 check_rate    2016 "$H1" 500000   0.5  4
 
