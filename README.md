@@ -233,8 +233,8 @@ echo imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk |
 ```
 
 The data goes to the sensor through the RP2040 of the camera module. The
-RP2040 keeps the blocks of every file it has sent in its flash and sends
-them from there the next time:
+RP2040 saves the blocks it receives in its flash and sends them from
+there the next time:
 
 | Load | Time |
 |---|---|
@@ -242,6 +242,32 @@ them from there the next time:
 | SSD MobileNet (3962 kB) from the flash | 2.2 to 2.5 s |
 | SqueezeNet (1566 kB) from the flash | 1.0 s |
 | module load with the firmware and SSD MobileNet from the flash | 3.9 s |
+
+The flash has room for 1536 blocks of 8183 bytes, 12.6 MB. A saved block
+replaces a block at a random place. An upload removes blocks of other
+files and some of its own, and the next loads of the file send the
+missing blocks again. The kernel log gives their number:
+
+```
+imx500 9-001a: network loaded in 32726 ms, 76 blocks over I2C
+```
+
+| Load of EfficientDet Lite0 (3718 kB, 458 blocks) | Blocks over I2C | Time |
+|---|---|---|
+| first | 425 | 157.1 s |
+| second | 76 | 32.7 s |
+| third | 10 | 8.8 s |
+| fourth | 3 | 5.3 s |
+| fifth | 1 | 3.8 s |
+
+A file of 65 kB was loaded between these loads. Another upload, of a
+file with 232 blocks missing, removed 211 of the 1495 blocks that the
+flash held of other files, blocks of the firmware among them.
+
+The size and the random replacement are conclusions from counts on one
+camera with RP2040 firmware version 15. The RP2040 was asked for every
+block of twelve files before and after a load. It held 1536 blocks in
+each of four counts.
 
 The cache needs MD5 in the kernel (`CONFIG_CRYPTO_MD5`). Without it every
 load goes over I2C.
@@ -459,9 +485,11 @@ it took 6 ms.
 ## Limitations
 
 - The first load of a network file takes 32 to 45 s for each megabyte.
-  The flash of the RP2040 did not hold four files of 11.3 MB together.
-  In a cycle through them each load took 22 to 52 s. Its capacity was
-  not measured.
+  The flash of the RP2040 holds 12.6 MB and replaces blocks at random.
+  The first loads after an upload are slower than later ones, and the
+  section Loading has the numbers. Files that fill most of the flash do
+  not settle. In a cycle through four files of 11.3 MB each load took 22
+  to 52 s.
 - The tensor overlay was tested with ten network files: the eight of the
   table above, `imx500_network_inputtensoronly.rpk` and
   `imx500_network_squeezenet1.0.rpk`. The output tensors were not
