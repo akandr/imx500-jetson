@@ -262,7 +262,9 @@ uploads and to its own, and its next loads send them again:
 | fourth | 3 | 5.3 s |
 | fifth | 1 | 3.8 s |
 
-The kernel log gives the number of blocks with every load.
+The kernel log gives the number of blocks with every load. A block takes
+0.37 s over I2C. `sudo ./install.sh --fast-i2c` sets the I2C bus of the
+camera connectors to 1 MHz, and a block then takes 0.24 s.
 
 The cache needs MD5 in the kernel (`CONFIG_CRYPTO_MD5`). Without it every
 load goes over I2C.
@@ -485,7 +487,7 @@ mode 0 runs on JetPack 7, and 6 ms in mode 1.
 - Auto exposure needs the firmware and a mode with tensor lines. It
   switches together with the white balance of the network input.
 - One camera at a time.
-- `--dkms` ran on JetPack 7 only.
+- `--dkms` and `--fast-i2c` ran on JetPack 7 only.
 
 ## Origin and license
 

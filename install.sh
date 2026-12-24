@@ -5,13 +5,14 @@
 # Installer for the IMX500 driver on a Jetson Orin Nano/NX devkit with
 # JetPack 6 or 7. Run on the board, then reboot.
 #
-#   sudo ./install.sh [--cam1] [--tensors] [--dkms]
+#   sudo ./install.sh [--cam1] [--tensors] [--dkms] [--fast-i2c]
 #   sudo ./install.sh --uninstall
 #
 # The camera is expected in CAM0, or in CAM1 with --cam1. With --tensors
 # every frame carries the output of the network in the sensor in rows
 # after the image. This needs the firmware files, see the README. With
 # --dkms the module is built by DKMS and built again for a new kernel.
+# --fast-i2c sets the I2C bus of the camera connectors to 1 MHz.
 #
 # Builds the module, merges the overlay onto a copy of the booted device
 # tree and points the default extlinux entry at that copy. The stock tree
@@ -26,13 +27,15 @@ UNINSTALL=""
 TENSORS=""
 CAM=""
 DKMS=""
+FAST_I2C=""
 for arg in "$@"; do
 	case "$arg" in
 	--uninstall)	UNINSTALL=1 ;;
 	--tensors)	TENSORS=1 ;;
 	--cam1)		CAM=cam1- ;;
 	--dkms)		DKMS=1 ;;
-	*)		echo "usage: $0 [--cam1] [--tensors] [--dkms] | --uninstall" >&2; exit 2 ;;
+	--fast-i2c)	FAST_I2C=1 ;;
+	*)		echo "usage: $0 [--cam1] [--tensors] [--dkms] [--fast-i2c] | --uninstall" >&2; exit 2 ;;
 	esac
 done
 
@@ -188,6 +191,9 @@ if [ -n "$TENSORS" ]; then
 else
 	fdtoverlay -i "$BASE" -o "$OV" "$DTBO"
 fi
+# cam_i2c is the parent of the mux that leads to both camera connectors
+[ -z "$FAST_I2C" ] ||
+	fdtput -t i "$OV" "$(fdtget -t s "$OV" /__symbols__ cam_i2c)" clock-frequency 1000000
 
 echo "== install kernel module =="
 dkms_remove
