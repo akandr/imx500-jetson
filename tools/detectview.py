@@ -60,6 +60,9 @@ CAPTURE, MMAP = 1, 1
 st = dict(fps=0.0, results=0.0, network="", task="", text="", ms=0.0, recording=0,
           gif="")
 view = {"jpeg": None}
+# A browser splits the stream wherever the boundary occurs. A short one
+# also occurs in the JPEG data.
+BOUNDARY = "imx500-jpeg-frame"
 record = {"frames": [], "start": 0.0, "until": 0.0, "path": ""}
 cond = threading.Condition()
 stop = threading.Event()
@@ -383,7 +386,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def stream(self):
         self.send_response(200)
-        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=f")
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=" + BOUNDARY)
         self.end_headers()
         last = None
         try:
@@ -394,8 +397,8 @@ class Handler(BaseHTTPRequestHandler):
                 if j is None or j is last:
                     continue
                 last = j
-                self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
-                                 % len(j) + j + b"\r\n")
+                self.wfile.write(b"--%s\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
+                                 % (BOUNDARY.encode(), len(j)) + j + b"\r\n")
         except (BrokenPipeError, ConnectionResetError):
             pass
 
