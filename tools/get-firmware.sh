@@ -22,9 +22,18 @@ MODELS=https://github.com/raspberrypi/imx500-models/raw/main
 DEST=/lib/firmware
 
 [ "$(id -u)" = 0 ] || { echo "ERROR: run with sudo" >&2; exit 2; }
-for t in curl dpkg-deb sha256sum zcat; do
+for t in dpkg-deb sha256sum zcat; do
 	command -v $t >/dev/null || { echo "ERROR: $t not installed" >&2; exit 2; }
 done
+# fetch <file> <url>
+if command -v curl >/dev/null; then
+	fetch() { curl -fsSL --retry 3 -o "$1" "$2"; }
+elif command -v wget >/dev/null; then
+	fetch() { wget -q --tries=3 -O "$1" "$2"; }
+else
+	echo "ERROR: neither curl nor wget is installed" >&2
+	exit 2
+fi
 case $NETWORK in
 */*|*[!A-Za-z0-9._+-]*) echo "ERROR: $NETWORK is not a file name" >&2; exit 2 ;;
 esac
@@ -32,8 +41,7 @@ esac
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-curl -fsSL --retry 3 -o "$TMP/Packages.gz" \
-	"$ARCHIVE/dists/trixie/main/binary-arm64/Packages.gz"
+fetch "$TMP/Packages.gz" "$ARCHIVE/dists/trixie/main/binary-arm64/Packages.gz"
 read -r file sum < <(zcat "$TMP/Packages.gz" | awk '
 	/^Package: /{p = ($2 == "imx500-firmware")}
 	p && /^Filename: /{f = $2}
@@ -43,14 +51,14 @@ read -r file sum < <(zcat "$TMP/Packages.gz" | awk '
 [ -n "$file" ] && [ -n "$sum" ] || { echo "ERROR: imx500-firmware not in the package index" >&2; exit 1; }
 
 echo "firmware: $(basename "$file")"
-curl -fsSL --retry 3 -o "$TMP/fw.deb" "$ARCHIVE/$file"
+fetch "$TMP/fw.deb" "$ARCHIVE/$file"
 echo "$sum  $TMP/fw.deb" | sha256sum -c --quiet
 dpkg-deb -x "$TMP/fw.deb" "$TMP/fw"
 install -m 644 "$TMP/fw/usr/lib/firmware/imx500_loader.fpk" \
 	"$TMP/fw/usr/lib/firmware/imx500_firmware.fpk" "$DEST/"
 
 echo "network:  $NETWORK"
-curl -fsSL --retry 3 -o "$TMP/$NETWORK" "$MODELS/$NETWORK"
+fetch "$TMP/$NETWORK" "$MODELS/$NETWORK"
 install -m 644 "$TMP/$NETWORK" "$DEST/"
 ln -sf "$NETWORK" "$DEST/imx500_network.rpk"
 
