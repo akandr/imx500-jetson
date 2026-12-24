@@ -5,12 +5,13 @@
 # Installer for the IMX500 driver on a Jetson Orin Nano/NX devkit with
 # JetPack 6 or 7. Run on the board, then reboot.
 #
-#   sudo ./install.sh [--cam1] [--tensors]
+#   sudo ./install.sh [--cam1] [--tensors] [--dkms]
 #   sudo ./install.sh --uninstall
 #
 # The camera is expected in CAM0, or in CAM1 with --cam1. With --tensors
 # every frame carries the output of the network in the sensor in rows
-# after the image. This needs the firmware files, see the README.
+# after the image. This needs the firmware files, see the README. With
+# --dkms the module is built by DKMS and built again for a new kernel.
 #
 # Builds the module, merges the overlay onto a copy of the booted device
 # tree and points the default extlinux entry at that copy. The stock tree
@@ -24,12 +25,14 @@ cd "$(dirname "$0")"
 UNINSTALL=""
 TENSORS=""
 CAM=""
+DKMS=""
 for arg in "$@"; do
 	case "$arg" in
 	--uninstall)	UNINSTALL=1 ;;
 	--tensors)	TENSORS=1 ;;
 	--cam1)		CAM=cam1- ;;
-	*)		echo "usage: $0 [--cam1] [--tensors] | --uninstall" >&2; exit 2 ;;
+	--dkms)		DKMS=1 ;;
+	*)		echo "usage: $0 [--cam1] [--tensors] [--dkms] | --uninstall" >&2; exit 2 ;;
 	esac
 done
 
@@ -91,6 +94,14 @@ echo "board type: $BOARD"
 
 KVER=$(uname -r)
 
+DKMS_PKG=imx500-jetson/$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' driver/dkms.conf)
+DKMS_SRC=/usr/src/${DKMS_PKG/\//-}
+dkms_remove() {
+	command -v dkms >/dev/null || return 0
+	dkms remove "$DKMS_PKG" --all >/dev/null 2>&1 || true
+	rm -rf "$DKMS_SRC"
+}
+
 if [ -n "$UNINSTALL" ]; then
 	echo "== uninstall =="
 	if [ -e "$EXT.orig" ]; then
@@ -100,6 +111,7 @@ if [ -n "$UNINSTALL" ]; then
 		echo "no $EXT.orig backup: leaving $EXT alone"
 		echo "  check its FDT line by hand if it names $OV"
 	fi
+	dkms_remove
 	rm -f "/lib/modules/$KVER/updates/imx500.ko" "$OV" "$PRISTINE" "$BASE_SRC"
 	depmod -a "$KVER"
 	rmmod imx500 2>/dev/null || true
@@ -178,7 +190,19 @@ else
 fi
 
 echo "== install kernel module =="
-make -C driver install
+dkms_remove
+if [ -n "$DKMS" ]; then
+	command -v dkms >/dev/null || apt_install dkms
+	# DKMS keeps a module it finds in updates and puts it back later
+	rm -f "/lib/modules/$KVER/updates/imx500.ko"
+	mkdir -p "$DKMS_SRC"
+	cp -r driver/imx500.c driver/*.h driver/Makefile driver/dkms.conf \
+		driver/compat "$DKMS_SRC"
+	dkms add "$DKMS_PKG"
+	dkms install "$DKMS_PKG" -k "$KVER"
+else
+	make -C driver install
+fi
 
 echo "== select the merged device tree =="
 # Back up extlinux.conf unless its default entry already names the merged
