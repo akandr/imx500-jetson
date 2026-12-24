@@ -6,9 +6,9 @@
 #
 #   sudo tests/capture-check.sh [--raw-only] [/dev/videoN]
 #
-# For each mode it measures the frame period at the default, the highest
-# and the lowest frame rate and checks that no frame is missing. At the
-# highest rate it selects the solid-colour test pattern and checks that
+# For each mode it measures the frame period at the default and the
+# highest frame rate, in the 4:3 modes also at the lowest, and checks that
+# no frame is missing. At the highest rate it selects the solid-colour test pattern and checks that
 # every pixel of a frame arrives with the programmed value at the Bayer
 # position the format names. It then switches a running stream to the
 # colour bars, and a frame has to hold the same bars on every line. It
@@ -16,7 +16,8 @@
 # log. Where the Argus GStreamer source is installed it also counts the
 # frames Argus delivers in each mode. --raw-only skips that part.
 #
-# With the tensors overlay the frame rate stops at the default. The test
+# With the tensors overlay the frame rate of the 4:3 modes stops at the
+# default and the 16:9 modes stay without tensor lines. The test
 # also counts the frames with valid output tensors and checks that the
 # sensor's auto exposure holds the image level and the frame rate.
 #
@@ -95,7 +96,7 @@ a = np.fromfile(path, dtype="<u2")
 if a.size != w * h:
     sys.exit(f"frame holds {a.size} samples, expected {w * h}")
 # tensor lines follow the image
-a = a.reshape(h, w)[:{4032: 3040, 2016: 1520}[w]] >> 6
+a = a.reshape(h, w)[:{4032: 3040, 2016: 1520, 3840: 2160, 1920: 1080}[w]] >> 6
 if fourcc == "bars":
     if (a[0::2] != a[0]).any() or (a[1::2] != a[1]).any():
         sys.exit("the bars differ from line to line")
@@ -284,11 +285,19 @@ else
 	check_auto    2016 "$H1" 30 60
 fi
 check_rate    2016 "$H1" 500000   0.5  4
+check_rate    3840 2160  default  15   45
+check_rate    3840 2160  18700000 18.7 75
+check_pattern 3840 2160  18700000 112
+check_rate    1920 1080  default  60   240
+check_rate    1920 1080  69000000 69   276
+check_pattern 1920 1080  69000000 414
 
 if [ -z "$RAW_ONLY" ] && gst-inspect-1.0 nvarguscamerasrc >/dev/null 2>&1; then
 	check_argus 0 4032 "$H0" 10
 	check_argus 1 2016 "$H1" 30
 	[ -n "$TENSORS" ] || check_argus 1 2016 "$H1" 50
+	check_argus 2 3840 2160 18
+	check_argus 3 1920 1080 60
 fi
 
 log=$(dmesg | sed -n "/$MARK/,\$p")

@@ -22,6 +22,11 @@ in CAM0. Other Jetson boards are not supported yet.
 |---|---|---|---|
 | 0 | 4032x3040 | 10 fps | 13.4 fps |
 | 1 | 2016x1520, 2x2 binned | 30 fps | 50 fps |
+| 2 | 3840x2160 | 15 fps | 18.7 fps |
+| 3 | 1920x1080, 2x2 binned | 60 fps | 69 fps |
+
+Modes 2 and 3 read the middle 2160 rows of the pixel array. They were
+tested on JetPack 7 only.
 
 ![ColorChecker frame](docs/colorchecker.jpg)
 
@@ -75,7 +80,7 @@ tools/raw2png.py frames.raw 2016 1520 frame.png
 |---|---|---|
 | `exposure` | microseconds | up to 2000000 |
 | `gain` | 1/16 | 16 to 5696. Analogue up to 356 (22x), digital above |
-| `frame_rate` | 1/1000000 fps | 0.5 to 13.4 fps in mode 0, 0.5 to 50 fps in mode 1 |
+| `frame_rate` | 1/1000000 fps | 0.5 fps to the highest frame rate of the mode |
 
 A stream starts at the default frame rate of its mode. A frame rate set
 before the stream starts is applied only with `override_enable=1`. The
@@ -200,12 +205,15 @@ and copies the files to `/lib/firmware`. The network file becomes
 Another file name from imx500-models can be given as an argument.
 
 `--tensors` adds a second overlay. It appends lines for the tensors to
-both modes and stops the frame rate at the default:
+modes 0 and 1 and stops their frame rate at the default:
 
 | Mode | Size | Image | Tensor lines | Frame rate |
 |---|---|---|---|---|
 | 0 | 4032x3168 | 4032x3040 | 128 | 0.5 to 10 fps |
 | 1 | 2016x1776 | 2016x1520 | 256 | 0.5 to 30 fps |
+
+Modes 2 and 3 stay as they are. They carry no tensor lines, and the
+network does not run in them.
 
 ### Loading
 
@@ -312,9 +320,9 @@ PIL.
 
 ### Auto exposure
 
-With the firmware loaded the sensor can set exposure and gain by itself.
-`auto_exposure=0` selects auto mode. Manual mode, `auto_exposure=1`, is
-the default.
+In the modes with tensor lines the sensor can set exposure and gain by
+itself. `auto_exposure=0` selects auto mode. Manual mode,
+`auto_exposure=1`, is the default.
 
 ```
 v4l2-ctl -d /dev/video0 --set-ctrl=auto_exposure=0
@@ -329,7 +337,9 @@ set.
 menu is 0 EV, entry 0 is -2 EV and entry 12 is +2 EV. After a step of
 1 EV the image settled in 0.7 s at 30 fps.
 
-Argus controls exposure and gain itself and needs manual mode.
+Argus controls exposure and gain itself and needs manual mode. In modes 2
+and 3 the firmware does not regulate, and `exposure` and `gain` apply in
+both settings of `auto_exposure`.
 
 ### Network input
 
@@ -374,14 +384,14 @@ after editing the overlay.
 sudo tests/capture-check.sh
 ```
 
-The script measures the frame rate of both modes at the default, the
-highest and the lowest setting and checks that no frame is missing. It
-compares a frame of the solid-colour test pattern with the programmed
-values, pixel for pixel, and checks that the colour bars are vertical. It
-reads the sensor temperature, counts the frames Argus delivers where
-Argus is installed, and fails on any VI error in the kernel log. With the
-tensor overlay it also counts the frames with valid output tensors and
-checks the auto exposure.
+The script measures the frame rate of each mode at the default and the
+highest setting, and of modes 0 and 1 at the lowest. It checks that no
+frame is missing. It compares a frame of the solid-colour test pattern
+with the programmed values, pixel for pixel, and checks that the colour
+bars are vertical. It reads the sensor temperature, counts the frames
+Argus delivers where Argus is installed, and fails on any VI error in the
+kernel log. With the tensor overlay it also counts the frames with valid
+output tensors and checks the auto exposure.
 
 ## Notes
 
@@ -390,16 +400,16 @@ The camera module carries an RP2040 on the sensor's I2C bus, at address
 firmware to it. The driver sends the commands to the RP2040 itself, and
 no separate bridge driver is needed.
 
-Both modes are cropped from the sensor's native 4056 and 2028 pixel
+Modes 0 and 1 are cropped from the sensor's native 4056 and 2028 pixel
 widths to a multiple of 32. At the native widths the Tegra VI drops the
 end of some lines.
 
-The default frame rates are the highest of the Raspberry Pi driver. That
-driver keeps at least 1117 lines of vertical blanking. In image-only mode
-the sensor works with less, and the highest frame rates of this driver
-leave 60 lines. On the one camera tested, frames arrived intact down to
-42 lines in mode 0 and down to 40 lines in mode 1. With two lines less
-the Tegra VI rejected every frame.
+The default frame rates of modes 0 and 1 are the highest of the Raspberry
+Pi driver. That driver keeps at least 1117 lines of vertical blanking. In
+image-only mode the sensor works with less, and the highest frame rates
+of this driver leave 60 lines. On the one camera tested, frames arrived
+intact down to 42 lines in modes 0 and 2 and down to 40 lines in modes 1
+and 3. With two lines less the Tegra VI rejected every frame.
 
 A control call on the video device is slow while a stream of mode 0 runs.
 With `v4l2-ctl` on JetPack 7 a read or a write took 0.6 to 1.9 s. In mode 1
@@ -416,9 +426,9 @@ it took 6 ms.
   compared with a reference.
 - Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
   the IMX500.
-- Auto exposure needs the firmware. In image-only mode exposure and gain
-  are manual. Auto exposure and the white balance of the network input
-  switch together.
+- Auto exposure needs the firmware and a mode with tensor lines.
+  Elsewhere exposure and gain are manual. Auto exposure and the white
+  balance of the network input switch together.
 - One camera, in CAM0.
 
 ## Origin and license

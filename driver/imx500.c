@@ -186,6 +186,8 @@ static const struct imx500_timing {
 } imx500_timings[] = {
 	[IMX500_MODE_4032x3040] = { 17900, 3040, 4056 },
 	[IMX500_MODE_2016x1520] = { 9398, 1520, 2028 },
+	[IMX500_MODE_3840x2160] = { 17900, 2160, 4056 },
+	[IMX500_MODE_1920x1080] = { 9398, 1080, 2028 },
 };
 
 static const s64 imx500_ev_bias_menu[] = {
@@ -704,6 +706,13 @@ static int imx500_set_group_hold(struct tegracam_device *tc_dev, bool val)
 	return imx500_write_reg(tc_dev->s_data, IMX500_REG_GROUP_HOLD, val);
 }
 
+/* The firmware sets the exposure in modes with inference only. */
+static bool imx500_ae_active(struct imx500 *priv)
+{
+	return priv->auto_exposure &&
+	       priv->tensor_lines[priv->s_data->mode];
+}
+
 static int imx500_set_gain(struct tegracam_device *tc_dev, s64 val)
 {
 	struct camera_common_data *s_data = tc_dev->s_data;
@@ -716,7 +725,7 @@ static int imx500_set_gain(struct tegracam_device *tc_dev, s64 val)
 	int err;
 
 	priv->gain = val;
-	if (priv->auto_exposure)
+	if (imx500_ae_active(priv))
 		return 0;
 
 	if (!factor) {
@@ -776,7 +785,7 @@ static int imx500_set_exposure(struct tegracam_device *tc_dev, s64 val)
 	if (!priv->frame_length)
 		priv->frame_length = imx500_frame_length_min(priv,
 							     s_data->mode);
-	if (priv->auto_exposure)
+	if (imx500_ae_active(priv))
 		return 0;
 
 	/* The register counts units of 2^shift lines, like the frame length. */
@@ -857,7 +866,7 @@ static int imx500_set_frame_rate(struct tegracam_device *tc_dev, s64 val)
 	priv->long_exp_shift = shift;
 
 	/* The frame length bounds the exposure. */
-	if (priv->auto_exposure)
+	if (imx500_ae_active(priv))
 		err = imx500_set_ae_limit(priv);
 	else if (priv->exposure)
 		err = imx500_set_exposure(tc_dev, priv->exposure);
@@ -1638,6 +1647,9 @@ static int imx500_set_mode(struct tegracam_device *tc_dev)
 		err = imx500_setup_inference(priv);
 	if (!err)
 		err = imx500_write_table(priv, imx500_mode_table[s_data->mode]);
+	if (!err && imx500_window_table[s_data->mode])
+		err = imx500_write_table(priv,
+					 imx500_window_table[s_data->mode]);
 	if (!err)
 		err = imx500_write_reg(s_data, IMX500_REG_ORIENTATION,
 				       imx500_orientation(s_data));

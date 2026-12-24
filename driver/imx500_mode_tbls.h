@@ -552,23 +552,77 @@ static const struct reg_8 imx500_mode_2016x1520[] = {
 	{ IMX500_TABLE_END, 0x00 }
 };
 
+/*
+ * The 16:9 modes read rows 440 to 2599 of the pixel array and crop the line
+ * to the middle 3840 or 1920 pixels. Each table follows the table of the
+ * 4:3 mode with the same binning.
+ */
+static const struct reg_8 imx500_window_3840x2160[] = {
+	{ 0x0346, 0x01 },
+	{ 0x0347, 0xb8 },
+	{ 0x034a, 0x0a },
+	{ 0x034b, 0x27 },
+	{ 0x0408, 0x00 },
+	{ 0x0409, 0x6c },
+	{ 0x040c, 0x0f },
+	{ 0x040d, 0x00 },
+	{ 0x040e, 0x08 },
+	{ 0x040f, 0x70 },
+	{ 0x034c, 0x0f },
+	{ 0x034d, 0x00 },
+	{ 0x034e, 0x08 },
+	{ 0x034f, 0x70 },
+	{ IMX500_TABLE_END, 0x00 }
+};
+
+static const struct reg_8 imx500_window_1920x1080[] = {
+	{ 0x0346, 0x01 },
+	{ 0x0347, 0xb8 },
+	{ 0x034a, 0x0a },
+	{ 0x034b, 0x27 },
+	{ 0x0408, 0x00 },
+	{ 0x0409, 0x36 },
+	{ 0x040c, 0x07 },
+	{ 0x040d, 0x80 },
+	{ 0x040e, 0x04 },
+	{ 0x040f, 0x38 },
+	{ 0x034c, 0x07 },
+	{ 0x034d, 0x80 },
+	{ 0x034e, 0x04 },
+	{ 0x034f, 0x38 },
+	{ IMX500_TABLE_END, 0x00 }
+};
+
 enum {
 	IMX500_MODE_4032x3040,
 	IMX500_MODE_2016x1520,
+	IMX500_MODE_3840x2160,
+	IMX500_MODE_1920x1080,
 };
 
 static const struct reg_8 *imx500_mode_table[] = {
 	[IMX500_MODE_4032x3040] = imx500_mode_4032x3040,
 	[IMX500_MODE_2016x1520] = imx500_mode_2016x1520,
+	[IMX500_MODE_3840x2160] = imx500_mode_4032x3040,
+	[IMX500_MODE_1920x1080] = imx500_mode_2016x1520,
+};
+
+static const struct reg_8 *imx500_window_table[] = {
+	[IMX500_MODE_3840x2160] = imx500_window_3840x2160,
+	[IMX500_MODE_1920x1080] = imx500_window_1920x1080,
 };
 
 static const int imx500_full_fps[] = { 10, 13 };
 static const int imx500_binned_fps[] = { 30, 50 };
+static const int imx500_uhd_fps[] = { 15, 18 };
+static const int imx500_fhd_fps[] = { 60, 69 };
 
 /* Same order as the device-tree modeX nodes. */
 static const struct camera_common_frmfmt imx500_frmfmt[] = {
 	{ { 4032, 3040 }, imx500_full_fps, 2, 0, IMX500_MODE_4032x3040 },
 	{ { 2016, 1520 }, imx500_binned_fps, 2, 0, IMX500_MODE_2016x1520 },
+	{ { 3840, 2160 }, imx500_uhd_fps, 2, 0, IMX500_MODE_3840x2160 },
+	{ { 1920, 1080 }, imx500_fhd_fps, 2, 0, IMX500_MODE_1920x1080 },
 };
 
 #endif /* __IMX500_MODE_TBLS_H__ */
