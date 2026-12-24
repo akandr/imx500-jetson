@@ -1560,6 +1560,13 @@ static int imx500_load(struct imx500 *priv, const char *name)
 	}
 	if (!err)
 		err = imx500_write_reg(priv->s_data, IMX500_REG_TEMP_CTRL, 0);
+	/*
+	 * A stream in a mode without tensor lines leaves the image-only mode
+	 * set, and the firmware then does not answer a network update.
+	 */
+	if (!err)
+		err = imx500_write_reg(priv->s_data, IMX500_REG_IMAGE_ONLY_MODE,
+				       0);
 	if (!err)
 		err = imx500_load_network(priv, name);
 	if (!priv->fw_loaded)
