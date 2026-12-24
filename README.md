@@ -290,6 +290,26 @@ they are 100 boxes, their scores, their class numbers and a count.
 With the SSD MobileNet file every second frame carries a new result at
 30 fps in mode 1, and every frame at 10 fps in mode 0.
 
+### Live view
+
+`tools/detectview.py` runs on the board and serves a web page with the
+image of mode 1 and the results drawn on it. An object detection network
+gets its boxes with label and score. A classification network gets its
+three best classes. The task and the labels come from the network file.
+Boxes are drawn for networks with the post-processing built in, such as
+the `_pp` files of imx500-models.
+
+```
+python3 tools/detectview.py --threshold 0.5
+```
+
+The page is at `http://<board address>:8083/` and is open to every host
+that reaches the board. `--record FILE.gif` writes the annotated frames
+to an animated GIF, and the page has a button for the same. The tool
+switches the auto exposure of the sensor on while it runs. It shows
+24 frames per second on the Orin Nano and needs python3 with numpy and
+PIL.
+
 ### Auto exposure
 
 With the firmware loaded the sensor can set exposure and gain by itself.
@@ -423,6 +443,11 @@ following work:
   [Raspberry Pi's libcamera](https://github.com/raspberrypi/libcamera/tree/next/src/ipa/rpi/cam_helper/imx500_tensor_parser),
   Copyright (C) 2024 Raspberry Pi Ltd, BSD-2-Clause. The default white
   balance gains come from the tuning file `imx500.json` in the same tree.
+- The keys of the network description that `tools/detectview.py` reads
+  follow
+  [`imx500.py`](https://github.com/raspberrypi/picamera2/blob/main/picamera2/devices/imx500/imx500.py)
+  of Raspberry Pi's picamera2, Copyright (c) 2021 Raspberry Pi,
+  BSD-2-Clause. No code is taken from it.
 - The temperature register and the auto exposure registers with their
   units are documented in
   [`libcamera_image_sensor_register.h`](https://github.com/SonySemiconductorSolutions/senscord-rpicam-imx500/blob/main/public/component/libcamera_image/src/libcamera_image_sensor_register.h)

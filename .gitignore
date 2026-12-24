@@ -10,3 +10,4 @@ modules.order
 build/
 .l4t-build/
 __pycache__/
+detect-*.gif
