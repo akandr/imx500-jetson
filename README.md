@@ -188,16 +188,16 @@ file. Neither is part of this repository. Raspberry Pi distributes both:
 [raspberrypi/imx500-models](https://github.com/raspberrypi/imx500-models).
 
 ```
-wget https://archive.raspberrypi.com/debian/pool/main/i/imx500-firmware/imx500-firmware_0.FF23+3_all.deb
-dpkg-deb -x imx500-firmware_0.FF23+3_all.deb fw
-sudo cp fw/usr/lib/firmware/imx500_*.fpk /lib/firmware/
-wget https://github.com/raspberrypi/imx500-models/raw/main/imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk
-sudo cp imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk /lib/firmware/
-sudo ln -s imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk \
-    /lib/firmware/imx500_network.rpk
+sudo tools/get-firmware.sh
 sudo ./install.sh --tensors
 sudo reboot
 ```
+
+`tools/get-firmware.sh` downloads the package and one network file,
+checks the package against the checksum in Raspberry Pi's package index
+and copies the files to `/lib/firmware`. The network file becomes
+`imx500_network.rpk`. The default is the SSD MobileNet object detector.
+Another file name from imx500-models can be given as an argument.
 
 `--tensors` adds a second overlay. It appends lines for the tensors to
 both modes and stops the frame rate at the default:
