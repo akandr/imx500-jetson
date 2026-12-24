@@ -301,26 +301,33 @@ they are 100 boxes, their scores, their class numbers and a count.
 
 ### Networks
 
-Four files of imx500-models were run. The table gives the frames that
+Eight files of imx500-models were run. The table gives the frames that
 carry a new result.
 
 | File | Output tensors | Mode 1, 30 fps | Mode 0, 10 fps |
 |---|---|---|---|
 | `imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk` | 100 boxes | every second frame | every frame |
+| `imx500_network_efficientdet_lite0_pp.rpk` | 100 boxes | every second frame | every frame |
+| `imx500_network_nanodet_plus_416x416_pp.rpk` | 300 boxes | every second frame | every frame |
 | `imx500_network_yolov8n_pp.rpk` | 300 boxes | every fourth frame | every second frame |
+| `imx500_network_yolo11n_pp.rpk` | 300 boxes | every fourth frame | every second frame |
 | `imx500_network_posenet.rpk` | keypoint maps of 23x31 cells | every frame | every frame |
+| `imx500_network_higherhrnet_coco.rpk` | three tensors of 30x17 values | every sixth frame | every third frame |
 | `imx500_network_deeplabv3plus.rpk` | class map of 320x320 cells | every third frame | every second frame |
 
-The input tensor of SSD MobileNet fits into the tensor lines of both
-modes. Of the other three the frame holds a part.
+The input tensors of SSD MobileNet and EfficientDet Lite0 fit into the
+tensor lines of both modes. The input tensor of HigherHRNet fits into
+those of mode 1. Of the other input tensors the frame holds the first
+rows.
 
 In a frame without a new result the firmware sends the tensor lines at
 the end of the frame. Every line of output tensors delays the last line
 by about 2 us, and the firmware cuts a frame that runs late. The Tegra VI
 flags a cut frame as an error. Frames arrived whole with up to 154 lines
 of output tensors in mode 1 and up to 60 in mode 0, over 1500 frames
-each. The driver warns when a network needs more. DeepLabV3+ needs 81
-lines in mode 0, and the VI flagged 6 of 600 frames there.
+each. The driver warns when a network needs more. Of the eight files
+DeepLabV3+ is the one above the limit. It needs 81 lines in mode 0, and
+the VI flagged 6 of 600 frames there.
 
 ### Live view
 
@@ -452,7 +459,7 @@ it took 6 ms.
 
 - The first load of a network file takes 32 s for each megabyte. The
   number of files the RP2040 keeps in its flash was not measured.
-- The tensor overlay was tested with six network files: the four of the
+- The tensor overlay was tested with ten network files: the eight of the
   table above, `imx500_network_inputtensoronly.rpk` and
   `imx500_network_squeezenet1.0.rpk`. The output tensors were not
   compared with a reference. Boxes, skeletons and class areas were
