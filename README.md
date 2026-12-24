@@ -43,8 +43,8 @@ sudo ./install.sh
 sudo reboot
 ```
 
-For a camera in CAM1 run `sudo ./install.sh --cam1`. The option can be
-combined with `--tensors` from the section on the neural network.
+For a camera in CAM1 run `sudo ./install.sh --cam1`. `--cam1` and
+`--tensors` can be combined.
 
 The installer builds the module, merges the device-tree overlay onto a
 copy of the tree the board boots, and points the default entry of
@@ -133,8 +133,8 @@ Patterns 2, 3 and 4 in mode 0.
 
 `red_pixel_value`, `green_red_pixel_value`, `blue_pixel_value` and
 `green_blue_pixel_value` set the solid colour. They take 12 bits, and the
-sensor sends the upper 10. A colour bar is 506 pixels wide in both modes,
-so a frame of mode 1 shows the first four bars.
+sensor sends the upper 10. A colour bar is 506 pixels wide in modes 0 and
+1, and a frame of mode 1 shows the first four bars.
 
 ## Temperature
 
@@ -172,7 +172,7 @@ gst-launch-1.0 nvarguscamerasrc sensor-mode=1 num-buffers=30 ! \
 ```
 
 NVIDIA ships no ISP tuning for the IMX500. The driver uses the tuning of
-the IMX477. Both sensors have 4056x3040 pixels of 1.55 um.
+the IMX477, a sensor with the same 4056x3040 pixels of 1.55 um.
 
 On JetPack 6 the overlay selects that tuning with its `badge` property.
 On JetPack 7 the installer runs `tools/make-nito.py`. The tool copies the
@@ -232,25 +232,12 @@ echo imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk |
     sudo tee /sys/bus/i2c/drivers/imx500/*/network
 ```
 
-The data goes to the sensor through the RP2040 of the camera module. The
-RP2040 saves the blocks it receives in its flash and sends them from
-there the next time:
-
-| Load | Time |
-|---|---|
-| first load of a file, over I2C | 32 to 45 s for each megabyte |
-| SSD MobileNet (3962 kB) from the flash | 2.2 to 2.5 s |
-| SqueezeNet (1566 kB) from the flash | 1.0 s |
-| module load with the firmware and SSD MobileNet from the flash | 3.9 s |
-
-The flash has room for 1536 blocks of 8183 bytes, 12.6 MB. A saved block
-replaces a block at a random place. An upload removes blocks of other
-files and some of its own, and the next loads of the file send the
-missing blocks again. The kernel log gives their number:
-
-```
-imx500 9-001a: network loaded in 32726 ms, 76 blocks over I2C
-```
+The data goes to the sensor through the RP2040 of the camera module, at
+32 to 45 s for each megabyte over I2C. The RP2040 saves the blocks in its
+flash and sends them from there the next time, at 0.6 s for each
+megabyte. On the camera tested the flash holds 1536 blocks of 8183 bytes,
+and a saved block replaces a random one. A file loses blocks to later
+uploads and to its own, and its next loads send them again:
 
 | Load of EfficientDet Lite0 (3718 kB, 458 blocks) | Blocks over I2C | Time |
 |---|---|---|
@@ -260,20 +247,10 @@ imx500 9-001a: network loaded in 32726 ms, 76 blocks over I2C
 | fourth | 3 | 5.3 s |
 | fifth | 1 | 3.8 s |
 
-A file of 65 kB was loaded between these loads. Another upload, of a
-file with 232 blocks missing, removed 211 of the 1495 blocks that the
-flash held of other files, blocks of the firmware among them.
-
-The size and the random replacement are conclusions from counts on one
-camera with RP2040 firmware version 15. The RP2040 was asked for every
-block of twelve files before and after a load. It held 1536 blocks in
-each of four counts.
+The kernel log gives the number of blocks with every load.
 
 The cache needs MD5 in the kernel (`CONFIG_CRYPTO_MD5`). Without it every
 load goes over I2C.
-
-A reset clears the firmware. A sensor with firmware stays in standby
-between streams and is reset when the driver is removed.
 
 A stream start in a mode with tensor lines fails when no network is
 loaded. On JetPack 7 the next stream can then deliver no frames, and the
@@ -292,15 +269,13 @@ sample. In mode 0 the first 2560 samples of a row carry data.
 | next | output tensors: a header row, then each tensor from a new row |
 | last | PQ line |
 
-The Tegra VI accepts lines of a second CSI data type before the image
-only. The driver sets the data type of the tensor lines to RAW10, and the
-VI stores them as image lines.
+The driver sets the CSI data type of the tensor lines to RAW10, and the
+Tegra VI stores them as image lines.
 
 A header marks its tensor as valid in the frames with a new result. The
 output tensors get the rows they need and the input tensor the other rows
 of the mode. In a mode with too few rows for both, the frame holds the
-first rows of the input tensor only. The lines of a mode are `active_h` in
-`dt/orin/tegra234-p3767-imx500-tensors-overlay.dts` less the image height.
+first rows of the input tensor.
 
 `tools/tensors.py` reads the tensors from a raw capture. It saves the
 input tensor as a PNG and the output tensors as a NumPy archive:
@@ -321,8 +296,8 @@ frame 19: output of ssdmobilenetv2fpnlite320x320_custom_pp_no_bg_mctq_Keras, net
   3 d_post_process/NMS:0 1: [100.]
 ```
 
-The tool prints the tensors as the network defines them. For this network
-they are 100 boxes, their scores, their class numbers and a count.
+For this network the tensors are 100 boxes, their scores, their class
+numbers and a count.
 
 ### Networks
 
@@ -346,13 +321,11 @@ those of mode 1. Of the other input tensors the frame holds the first
 rows.
 
 In a frame without a new result the firmware sends the tensor lines at
-the end of the frame. Every line of output tensors delays the last line
-by about 2 us, and the firmware cuts a frame that runs late. The Tegra VI
-flags a cut frame as an error. Frames arrived whole with up to 154 lines
-of output tensors in mode 1 and up to 60 in mode 0, over 1500 frames
-each. The driver warns when a network needs more. Of the eight files
-DeepLabV3+ is the one above the limit. It needs 81 lines in mode 0, and
-the VI flagged 6 of 600 frames there.
+the end of the frame and cuts a frame that runs late. The Tegra VI
+rejects a cut frame. Frames arrived whole with up to 154 lines of output
+tensors in mode 1 and up to 60 in mode 0. The driver warns when a network
+needs more. DeepLabV3+ needs 81 lines in mode 0, and the VI rejected 6 of
+600 frames there.
 
 ### Live view
 
@@ -369,8 +342,7 @@ image of mode 1 and the results drawn on it:
 The task and the labels come from the network file. Boxes are drawn for
 networks with the post-processing built in, such as the `_pp` files of
 imx500-models. The YOLO files carry no description. They need
-`--bbox-order xy` and get the COCO class names. `tools/postprocess.py`
-holds the decoders.
+`--bbox-order xy` and get the COCO class names.
 
 ```
 python3 tools/detectview.py --threshold 0.5
@@ -380,14 +352,13 @@ The page is at `http://<board address>:8083/` and is open to every host
 that reaches the board. `--record FILE.gif` writes the annotated frames
 to an animated GIF, and the page has a button for the same. The tool
 switches the auto exposure of the sensor on while it runs. On the Orin
-Nano it shows 24 frames per second with SSD MobileNet or YOLOv8n, 25
-with HigherHRNet and 20 with PoseNet or DeepLabV3+. It needs python3 with
-numpy and PIL.
+Nano it shows 20 to 25 frames per second. It needs python3 with numpy and
+PIL.
 
 ### Auto exposure
 
-In the modes with tensor lines the sensor can set exposure and gain by
-itself. `auto_exposure=0` selects auto mode. Manual mode,
+In the modes with tensor lines the firmware of the sensor can set
+exposure and gain. `auto_exposure=0` selects auto mode. Manual mode,
 `auto_exposure=1`, is the default.
 
 ```
@@ -403,14 +374,17 @@ set.
 menu is 0 EV, entry 0 is -2 EV and entry 12 is +2 EV. After a step of
 1 EV the image settled in 0.7 s at 30 fps.
 
-Argus controls exposure and gain itself and needs manual mode. In modes 2
-and 3 the firmware does not regulate, and `exposure` and `gain` apply in
-both settings of `auto_exposure`.
+In modes 2 and 3 the firmware does not regulate, and `exposure` and `gain`
+apply in both settings of `auto_exposure`.
+
+Argus controls exposure and gain and needs manual mode. It delivers the
+frames of both tensor modes, and the ISP treats the tensor lines as image
+lines.
 
 ### Network input
 
-The network receives the whole image, scaled by the sensor. Exposure and
-gain act on this image as well. The raw image carries no white balance.
+The network receives the whole image, scaled by the sensor, with the
+exposure and gain of the stream. The raw image carries no white balance.
 
 In manual mode the module parameters `wb_red` and `wb_blue` set the gains
 of red and blue against green for the network input, in units of 1/256.
@@ -424,9 +398,6 @@ echo 620 | sudo tee /sys/module/imx500/parameters/wb_red
 
 In auto mode the sensor balances the colours of the network input, and
 the two parameters are unused.
-
-Argus delivers the frames of both tensor modes. The ISP treats the tensor
-lines as image lines.
 
 ## Orientation
 
@@ -451,60 +422,44 @@ sudo tests/capture-check.sh
 ```
 
 The script measures the frame rate of each mode at the default and the
-highest setting, and of modes 0 and 1 at the lowest. It checks that no
+highest setting, and of modes 0 and 1 at the lowest, and checks that no
 frame is missing. It compares a frame of the solid-colour test pattern
 with the programmed values, pixel for pixel, and checks that the colour
 bars are vertical. It reads the sensor temperature, counts the frames
-Argus delivers where Argus is installed, and fails on any VI error in the
-kernel log. With the tensor overlay it also counts the frames with valid
-output tensors and checks the auto exposure. After the streams of modes
-2 and 3 it loads the smallest other network file of `/lib/firmware`,
-where there is one, and then the first network again.
+Argus delivers and fails on any VI error in the kernel log. With the
+tensor overlay it also counts the frames with valid output tensors,
+checks the auto exposure and changes the network.
 
 ## Notes
 
 The camera module carries an RP2040 on the sensor's I2C bus, at address
 0x40. It controls the reset and the clock of the sensor and passes the
-firmware to it. The driver sends the commands to the RP2040 itself, and
-no separate bridge driver is needed.
+firmware to it. The driver sends the commands to the RP2040, and no
+separate bridge driver is needed.
 
 Modes 0 and 1 are cropped from the sensor's native 4056 and 2028 pixel
 widths to a multiple of 32. At the native widths the Tegra VI drops the
 end of some lines.
 
-The default frame rates of modes 0 and 1 are the highest of the Raspberry
-Pi driver. That driver keeps at least 1117 lines of vertical blanking. In
-image-only mode the sensor works with less, and the highest frame rates
-of this driver leave 60 lines. On the one camera tested, frames arrived
-intact down to 42 lines in modes 0 and 2 and down to 40 lines in modes 1
-and 3. With two lines less the Tegra VI rejected every frame.
+The Raspberry Pi driver keeps at least 1117 lines of vertical blanking,
+and the default frame rates of modes 0 and 1 are its highest. The highest
+frame rates of this driver leave 60 lines. On the camera tested, frames
+arrived intact down to 42 lines.
 
-A control call on the video device is slow while a stream of mode 0 runs.
-With `v4l2-ctl` on JetPack 7 a read or a write took 0.6 to 1.9 s. In mode 1
-it took 6 ms.
+A control call on the video device takes 0.6 to 1.9 s while a stream of
+mode 0 runs on JetPack 7, and 6 ms in mode 1.
 
 ## Limitations
 
 - The first load of a network file takes 32 to 45 s for each megabyte.
-  The flash of the RP2040 holds 12.6 MB and replaces blocks at random.
-  The first loads after an upload are slower than later ones, and the
-  section Loading has the numbers. Files that fill most of the flash do
-  not settle. In a cycle through four files of 11.3 MB each load took 22
-  to 52 s.
-- The tensor overlay was tested with ten network files: the eight of the
-  table above, `imx500_network_inputtensoronly.rpk` and
-  `imx500_network_squeezenet1.0.rpk`. The output tensors were not
-  compared with a reference. Boxes, skeletons and class areas were
-  checked by eye against the scene.
+- The output tensors were not compared with a reference. Boxes, skeletons
+  and class areas were checked by eye against the scene.
 - A network with more than 154 lines of output tensors in mode 1, or more
-  than 60 in mode 0, loses frames. The section Networks has the numbers.
-- `tools/detectview.py` draws no results of detection networks without
-  built-in post-processing.
+  than 60 in mode 0, loses frames.
 - Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
   the IMX500.
-- Auto exposure needs the firmware and a mode with tensor lines.
-  Elsewhere exposure and gain are manual. Auto exposure and the white
-  balance of the network input switch together.
+- Auto exposure needs the firmware and a mode with tensor lines. It
+  switches together with the white balance of the network input.
 - One camera at a time.
 
 ## Origin and license
