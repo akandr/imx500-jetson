@@ -24,6 +24,7 @@
 #include <crypto/hash.h>
 #include <crypto/md5.h>
 #include <linux/crc32.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
@@ -37,6 +38,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/version.h>
 #include <linux/workqueue.h>
@@ -179,15 +181,24 @@ enum imx500_dd_channel {
 #define IMX500_AE_GAIN_MAX		170
 #define IMX500_EV_BIAS_DEFAULT		6
 
+/*
+ * In a frame without a new result the firmware sends the tensor lines at
+ * the end of the frame, and each line of the output channel delays the last
+ * one by 2 us. The firmware cuts a frame that runs late and the Tegra VI
+ * rejects it. output_lines is the highest count that passed 1500 frames:
+ * 60 at 4032x3168, where one frame in 100 was cut with 81, and 154 at
+ * 2016x1776, where one in 250 was cut with 160.
+ */
 static const struct imx500_timing {
 	u32 line_length;
 	u32 height;
 	u32 width;	/* before the digital crop */
+	u32 output_lines;
 } imx500_timings[] = {
-	[IMX500_MODE_4032x3040] = { 17900, 3040, 4056 },
-	[IMX500_MODE_2016x1520] = { 9398, 1520, 2028 },
-	[IMX500_MODE_3840x2160] = { 17900, 2160, 4056 },
-	[IMX500_MODE_1920x1080] = { 9398, 1080, 2028 },
+	[IMX500_MODE_4032x3040] = { 17900, 3040, 4056, 60 },
+	[IMX500_MODE_2016x1520] = { 9398, 1520, 2028, 154 },
+	[IMX500_MODE_3840x2160] = { 17900, 2160, 4056, 60 },
+	[IMX500_MODE_1920x1080] = { 9398, 1080, 2028, 154 },
 };
 
 static const s64 imx500_ev_bias_menu[] = {
@@ -318,6 +329,7 @@ struct imx500 {
 	size_t				nw_size;
 	/* input and output tensor lines of 2560 bytes the network asks for */
 	u32				nw_lines[2];
+	u32				nw_outputs;
 	struct camera_common_frmfmt	frmfmt[ARRAY_SIZE(imx500_frmfmt)];
 	struct camera_common_sensor_ops	ops;
 	struct camera_common_data	*s_data;
@@ -1302,10 +1314,10 @@ out:
 	return err;
 }
 
-/* The register list is the member imx500_regs of a newc cpio archive. */
-static const u8 *imx500_find_nw_regs(const u8 *data, size_t len, size_t *size)
+/* A network file ends with a newc cpio archive. */
+static const u8 *imx500_find_nw_file(const u8 *data, size_t len,
+				     const char *name, size_t *size)
 {
-	static const char name[] = "imx500_regs";
 	const size_t hdr = 110;
 
 	while (len >= hdr && !memcmp(data, "070701", 6)) {
@@ -1323,8 +1335,8 @@ static const u8 *imx500_find_nw_regs(const u8 *data, size_t len, size_t *size)
 		start = ALIGN(hdr + namesize, 4);
 		if (start > len || filesize > len - start)
 			break;
-		if (namesize == sizeof(name) &&
-		    !memcmp(data + hdr, name, sizeof(name))) {
+		if (namesize == strlen(name) + 1 &&
+		    !memcmp(data + hdr, name, namesize)) {
 			*size = filesize;
 			return data + start;
 		}
@@ -1380,37 +1392,58 @@ static int imx500_write_nw_regs(struct imx500 *priv, const u8 *regs,
 	return 0;
 }
 
-/*
- * The network counts lines of 2560 bytes, a header line and then the data.
- * Each output tensor starts on a new line, so a narrower mode can need one
- * more line for each of them.
- */
-static u32 imx500_scale_lines(u32 lines, u32 width, bool output)
+/* network_info.txt of a network file has the line outputTensorNum=<count>. */
+static u32 imx500_nw_outputs(const u8 *data, size_t len)
 {
-	if (!lines || width >= IMX500_TENSOR_LINE_MAX)
-		return lines;
+	static const char key[] = "outputTensorNum=";
+	const char *info, *p;
+	size_t size;
+	u32 count = 0;
 
-	return 1 + DIV_ROUND_UP((lines - 1) * IMX500_TENSOR_LINE_MAX, width) +
-	       (output ? lines - 1 : 0);
+	info = (const char *)imx500_find_nw_file(data, len, "network_info.txt",
+						 &size);
+	p = info ? strnstr(info, key, size) : NULL;
+	if (!p)
+		return 0;
+
+	for (p += strlen(key); p < info + size && isdigit(*p) &&
+	     count < IMX500_NW_LINES_MAX; p++)
+		count = count * 10 + *p - '0';
+
+	return count;
 }
 
 /*
- * Lines of the input tensor and of the output tensors in a mode. The input
- * tensor is left out when the mode has no room for both.
+ * The network counts lines of 2560 bytes, a header line and then the data.
+ * Each tensor starts on a new line, so a narrower mode can need one more
+ * line for every tensor after the first.
+ */
+static u32 imx500_scale_lines(u32 lines, u32 width, u32 tensors)
+{
+	if (lines < 2 || width >= IMX500_TENSOR_LINE_MAX)
+		return lines;
+
+	return DIV_ROUND_UP((lines - 1) * IMX500_TENSOR_LINE_MAX, width) +
+	       clamp(tensors, 1U, lines - 1);
+}
+
+/*
+ * Lines of the two tensor channels in a mode. The output channel gets the
+ * lines its tensors need and the input channel the rest of the mode. With
+ * fewer lines than *in_full the input tensor is cut short.
  */
 static int imx500_tensor_layout(struct imx500 *priv, unsigned int mode,
-				u32 *in, u32 *out)
+				u32 *in, u32 *out, u32 *in_full)
 {
 	u32 width = priv->frmfmt[mode].size.width;
 	u32 room = priv->tensor_lines[mode] - 2;
 
-	*in = imx500_scale_lines(priv->nw_lines[0], width, false);
-	*out = imx500_scale_lines(priv->nw_lines[1], width, true);
+	*in_full = imx500_scale_lines(priv->nw_lines[0], width, 1);
+	*out = imx500_scale_lines(priv->nw_lines[1], width,
+				  priv->nw_outputs ?: priv->nw_lines[1]);
 	if (*out > room)
 		return -ENOSPC;
-	if (*in > room - *out)
-		*in = 0;
-	*out = room - *in;
+	*in = room - *out;
 
 	return 0;
 }
@@ -1448,7 +1481,8 @@ static int imx500_load_network(struct imx500 *priv, const char *name)
 		goto loaded;
 
 	valid = imx500_fw_valid_size(fw->data, fw->size);
-	regs = imx500_find_nw_regs(fw->data + valid, fw->size - valid, &size);
+	regs = imx500_find_nw_file(fw->data + valid, fw->size - valid,
+				   "imx500_regs", &size);
 	if (!valid || !regs || size % 7) {
 		dev_err(dev, "%s is not a network file\n", name);
 		err = -EINVAL;
@@ -1479,18 +1513,24 @@ static int imx500_load_network(struct imx500 *priv, const char *name)
 		 ktime_ms_delta(ktime_get(), start));
 	priv->nw_lines[0] = lines[0];
 	priv->nw_lines[1] = lines[1];
+	priv->nw_outputs = imx500_nw_outputs(fw->data + valid, fw->size - valid);
 	priv->nw_crc = crc;
 	priv->nw_size = fw->size;
 	priv->nw_loaded = true;
 
 	for (mode = 0; mode < ARRAY_SIZE(priv->frmfmt); mode++) {
-		u32 in, out;
+		u32 in, out, in_full;
 
-		if (!priv->tensor_lines[mode] || !lines[0])
+		if (!priv->tensor_lines[mode] ||
+		    imx500_tensor_layout(priv, mode, &in, &out, &in_full))
 			continue;
-		if (imx500_tensor_layout(priv, mode, &in, &out) || !in)
+		if (in < in_full)
 			dev_info(dev, "mode%u has no room for the input tensor\n",
 				 mode);
+		if (out > imx500_timings[mode].output_lines)
+			dev_warn(dev,
+				 "mode%u: %u lines of output tensors, the VI can reject frames above %u\n",
+				 mode, out, imx500_timings[mode].output_lines);
 	}
 loaded:
 	imx500_set_nw_name(priv, name);
@@ -1549,7 +1589,7 @@ static void imx500_load_work(struct work_struct *work)
  * Tegra's VI drops a frame with lines of another data type after the image.
  * The four inference channels are sent as RAW10 lines of the image width
  * with one byte in the upper 8 bits of each pixel. Order: one KPI line, the
- * input tensor, the output tensors, one PQ line. The output channel takes
+ * input tensor, the output tensors, one PQ line. The input channel takes
  * the lines no tensor needs, and the frame always has the height of the
  * mode.
  */
@@ -1559,10 +1599,11 @@ static int imx500_setup_inference(struct imx500 *priv)
 	u32 width = priv->frmfmt[s_data->mode].size.width;
 	u32 lines[IMX500_NUM_CH] = { 1, 0, 0, 1 };
 	unsigned int ch;
+	u32 in_full;
 	int err;
 
 	err = imx500_tensor_layout(priv, s_data->mode, &lines[IMX500_CH_INPUT],
-				   &lines[IMX500_CH_OUTPUT]);
+				   &lines[IMX500_CH_OUTPUT], &in_full);
 	if (err) {
 		dev_err(s_data->dev,
 			"the mode has too few lines for the output tensors\n");
