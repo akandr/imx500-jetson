@@ -8,6 +8,18 @@ runs in its image-only mode and needs no firmware files. With the tensor
 overlay the sensor also runs a neural network, and every frame carries the
 output of the network in lines after the image.
 
+| SSD MobileNet, object detection | YOLOv8n, object detection |
+|---|---|
+| ![People in a room with boxes](docs/demo-detection.gif) | ![Street with boxes](docs/demo-road.gif) |
+
+| DeepLabV3+, segmentation | PoseNet, pose estimation |
+|---|---|
+| ![Street with class areas](docs/demo-segmentation.gif) | ![Driver with a skeleton](docs/demo-pose.gif) |
+
+The camera films a monitor that plays video clips. The boxes, class areas
+and skeletons are the output of the network in the sensor, drawn by
+`tools/detectview.py`.
+
 ## Status
 
 Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768) with one camera,
@@ -517,3 +529,11 @@ following work:
 
 The Argus tuning file is built on the board from the file NVIDIA installs
 there. This repository holds no NVIDIA tuning data.
+
+The animations at the top show parts of `classroom.mp4` and
+`driver-action-recognition.mp4` from Intel's
+[sample-videos](https://github.com/intel-iot-devkit/sample-videos),
+CC BY 4.0, and of
+[City Driving 4K: Kraków Poland 2024](https://commons.wikimedia.org/wiki/File:City_Driving_4K-_Krak%C3%B3w_Poland_2024.webm)
+by Relaxing Roads 4K, CC BY 3.0. The clips were filmed from a monitor, cut
+and scaled, and the results of the networks were drawn on them.
