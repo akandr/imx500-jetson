@@ -13,8 +13,9 @@
  *   drivers/spi/spi-rp2040-gpio-bridge.c
  *   Copyright (C) 2023, 2024, Raspberry Pi Ltd
  *
- * The address and range of the temperature register are documented in
- * Sony's senscord-rpicam-imx500, libcamera_image_sensor_register.h.
+ * The temperature register and the auto exposure registers with their
+ * units are documented in Sony's senscord-rpicam-imx500,
+ * libcamera_image_sensor_register.h and rpicam_app_adapter.cpp.
  *
  * The tegracam glue follows NVIDIA's imx219.c:
  *   Copyright (c) 2015-2020, NVIDIA CORPORATION.  All rights reserved.
@@ -97,11 +98,18 @@
 #define IMX500_REG_MAIN_FW_VERSION	0xd07c
 #define IMX500_REG_STRM_MODE_SEL	0xd100
 #define IMX500_STRM_MODE_DNN		4
+#define IMX500_REG_AWB_MODE		0xd23c	/* 0 is auto */
+#define IMX500_REG_AE_MODE		0xd23d	/* 0 is auto */
+#define IMX500_REG_EVREF		0xd260
+#define IMX500_REG_AGCGAIN_MAX		0xd26e
+#define IMX500_REG_AELINE_LIMIT_F	0xd2b2
+#define IMX500_REG_AELINE_MAXSHT_LIMIT	0xd2b4
 #define IMX500_REG_DWP_AP_VC_VOFF	0xd500
 #define IMX500_REG_DWP_AP_VC_HOFF	0xd502
 #define IMX500_REG_DWP_AP_VC_VSIZE	0xd504
 #define IMX500_REG_DWP_AP_VC_HSIZE	0xd506
 #define IMX500_REG_NETWORK_SEL		0xd701
+#define IMX500_REG_ISP_MANUAL_MODE	0xd800
 #define IMX500_REG_COLOUR_BALANCE_R	0xd804
 #define IMX500_REG_COLOUR_BALANCE_GR	0xd806
 #define IMX500_REG_COLOUR_BALANCE_GB	0xd808
@@ -159,6 +167,16 @@ enum imx500_dd_channel {
 #define IMX500_DGTL_GAIN_MAX		0x0fff
 /* 12 bits. A 10-bit mode sends the upper 10. */
 #define IMX500_TEST_COLOUR_MAX		0x0fff
+/*
+ * The firmware counts the shutter limit of its auto exposure in units of
+ * 100 us at an input clock of 27 MHz. The module supplies 24 MHz, and a
+ * unit measured 112.8 us in both modes. With a limit above the frame length
+ * the firmware lengthens the frame. 113.5 us keeps the limit below it.
+ */
+#define IMX500_AE_SHUTTER_UNIT_NS	113500
+/* 51 dB in units of 0.3 dB, the range of the gain control */
+#define IMX500_AE_GAIN_MAX		170
+#define IMX500_EV_BIAS_DEFAULT		6
 
 static const struct imx500_timing {
 	u32 line_length;
@@ -167,6 +185,17 @@ static const struct imx500_timing {
 } imx500_timings[] = {
 	[IMX500_MODE_4032x3040] = { 17900, 3040, 4056 },
 	[IMX500_MODE_2016x1520] = { 9398, 1520, 2028 },
+};
+
+static const s64 imx500_ev_bias_menu[] = {
+	-2000, -1667, -1333, -1000, -667, -333, 0,
+	333, 667, 1000, 1333, 1667, 2000,
+};
+
+/* The EV reference of the firmware, 0x1888 after a load, times 2^bias. */
+static const u16 imx500_evref[] = {
+	1570, 1978, 2492, 3140, 3956, 4984, 0x1888,
+	7912, 9969, 12560, 15825, 19938, 25120,
 };
 
 /* The index is the value of the test pattern register. */
@@ -253,14 +282,18 @@ struct imx500 {
 	u32				frame_length;
 	unsigned int			long_exp_shift;
 	s64				exposure;
+	s64				gain;
 	bool				streaming;
 	/*
-	 * Held for the test pattern registers. A control writes them while
-	 * in_use is set, a stream start writes them and sets in_use.
+	 * Held for the test pattern and auto exposure registers. A control
+	 * writes them while in_use is set, a stream start writes them and
+	 * sets in_use.
 	 */
 	struct mutex			ctrl_lock;
 	u32				test_pattern;
 	u32				test_colour[4];
+	bool				auto_exposure;
+	u32				ev_bias;
 	/* lines after the image in each mode, from active_h */
 	u32				tensor_lines[ARRAY_SIZE(imx500_frmfmt)];
 	bool				tensor_modes;
@@ -673,12 +706,17 @@ static int imx500_set_group_hold(struct tegracam_device *tc_dev, bool val)
 static int imx500_set_gain(struct tegracam_device *tc_dev, s64 val)
 {
 	struct camera_common_data *s_data = tc_dev->s_data;
+	struct imx500 *priv = tc_dev->priv;
 	const struct sensor_mode_properties *mode =
 		&s_data->sensor_props.sensor_modes[s_data->mode_prop_idx];
 	s64 factor = mode->control_properties.gain_factor;
 	s64 dgain = IMX500_DGTL_GAIN_UNITY;
 	s64 reg;
 	int err;
+
+	priv->gain = val;
+	if (priv->auto_exposure)
+		return 0;
 
 	if (!factor) {
 		dev_err(tc_dev->dev, "gain_factor is zero\n");
@@ -737,6 +775,8 @@ static int imx500_set_exposure(struct tegracam_device *tc_dev, s64 val)
 	if (!priv->frame_length)
 		priv->frame_length = imx500_frame_length_min(priv,
 							     s_data->mode);
+	if (priv->auto_exposure)
+		return 0;
 
 	/* The register counts units of 2^shift lines, like the frame length. */
 	lines = div64_u64(val * IMX500_PIXEL_RATE,
@@ -752,6 +792,19 @@ static int imx500_set_exposure(struct tegracam_device *tc_dev, s64 val)
 		lines, shift);
 
 	return imx500_write_reg16(s_data, IMX500_REG_EXPOSURE, lines);
+}
+
+static int imx500_set_ae_limit(struct imx500 *priv)
+{
+	struct camera_common_data *s_data = priv->s_data;
+	const struct imx500_timing *t = &imx500_timings[s_data->mode];
+	u64 lines = (priv->frame_length >> priv->long_exp_shift) -
+		    IMX500_EXPOSURE_OFFSET;
+	u64 limit = div64_u64(lines * t->line_length * NSEC_PER_SEC,
+			      IMX500_PIXEL_RATE * IMX500_AE_SHUTTER_UNIT_NS);
+
+	return imx500_write_reg16(s_data, IMX500_REG_AELINE_MAXSHT_LIMIT,
+				  clamp_t(u64, limit, 1, U16_MAX));
 }
 
 static int imx500_set_frame_rate(struct tegracam_device *tc_dev, s64 val)
@@ -803,7 +856,9 @@ static int imx500_set_frame_rate(struct tegracam_device *tc_dev, s64 val)
 	priv->long_exp_shift = shift;
 
 	/* The frame length bounds the exposure. */
-	if (priv->exposure)
+	if (priv->auto_exposure)
+		err = imx500_set_ae_limit(priv);
+	else if (priv->exposure)
 		err = imx500_set_exposure(tc_dev, priv->exposure);
 
 	return err;
@@ -978,22 +1033,70 @@ static int imx500_set_test_pattern(struct imx500 *priv)
 	return imx500_write_regs(s_data, regs, ARRAY_SIZE(regs));
 }
 
+/*
+ * The firmware starts with its ISP in manual mode. With the mode off it
+ * sets exposure and gain of the sensor and balances the colours of the
+ * network input. The registers keep their values between streams.
+ */
+static int imx500_set_auto_exposure(struct imx500 *priv)
+{
+	struct camera_common_data *s_data = priv->s_data;
+	const struct imx500_reg regs[] = {
+		{ IMX500_REG_AELINE_LIMIT_F, 1, 1 },
+		{ IMX500_REG_AGCGAIN_MAX, 1, IMX500_AE_GAIN_MAX },
+		{ IMX500_REG_EVREF, 2, imx500_evref[priv->ev_bias] },
+		{ IMX500_REG_AE_MODE, 1, 0 },
+		{ IMX500_REG_AWB_MODE, 1, 0 },
+		{ IMX500_REG_ISP_MANUAL_MODE, 1, !priv->auto_exposure },
+	};
+	int err;
+
+	if (!priv->tensor_lines[s_data->mode])
+		return 0;
+
+	err = imx500_set_ae_limit(priv);
+	if (!err)
+		err = imx500_write_regs(s_data, regs, ARRAY_SIZE(regs));
+	if (err || priv->auto_exposure)
+		return err;
+
+	/* The firmware leaves its last gain and exposure in the registers. */
+	err = imx500_set_gain(priv->tc_dev, priv->gain);
+	if (!err)
+		err = imx500_set_exposure(priv->tc_dev, priv->exposure);
+
+	return err;
+}
+
 static int imx500_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct tegracam_ctrl_handler *hdl =
 		container_of(ctrl->handler, struct tegracam_ctrl_handler,
 			     ctrl_handler);
 	struct imx500 *priv = tegracam_get_privdata(hdl->tc_dev);
+	bool ae = false;
 	int err = 0;
 
 	mutex_lock(&priv->ctrl_lock);
-	if (ctrl->id == V4L2_CID_TEST_PATTERN)
+	switch (ctrl->id) {
+	case V4L2_CID_EXPOSURE_AUTO:
+		priv->auto_exposure = ctrl->val == V4L2_EXPOSURE_AUTO;
+		ae = true;
+		break;
+	case V4L2_CID_AUTO_EXPOSURE_BIAS:
+		priv->ev_bias = ctrl->val;
+		ae = true;
+		break;
+	case V4L2_CID_TEST_PATTERN:
 		priv->test_pattern = ctrl->val;
-	else
+		break;
+	default:
 		priv->test_colour[ctrl->id - V4L2_CID_TEST_PATTERN_RED] =
 			ctrl->val;
+	}
 	if (priv->in_use)
-		err = imx500_set_test_pattern(priv);
+		err = ae ? imx500_set_auto_exposure(priv) :
+			   imx500_set_test_pattern(priv);
 	mutex_unlock(&priv->ctrl_lock);
 
 	return err;
@@ -1542,6 +1645,8 @@ static int imx500_set_mode(struct tegracam_device *tc_dev)
 	if (!err) {
 		mutex_lock(&priv->ctrl_lock);
 		err = imx500_set_test_pattern(priv);
+		if (!err)
+			err = imx500_set_auto_exposure(priv);
 		priv->in_use = !err;
 		mutex_unlock(&priv->ctrl_lock);
 	}
@@ -1714,9 +1819,10 @@ static int imx500_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 }
 
 /*
- * tegracam has no test pattern control. It creates its control handler and
- * registers the subdevice in one call, and the VI copies the control list
- * once the subdevice is bound. The standard controls are added in between.
+ * tegracam has no test pattern and no auto exposure control. It creates its
+ * control handler and registers the subdevice in one call, and the VI copies
+ * the control list once the subdevice is bound. The standard controls are
+ * added in between. Auto exposure needs the firmware.
  */
 static int imx500_registered(struct v4l2_subdev *sd)
 {
@@ -1739,6 +1845,18 @@ static int imx500_registered(struct v4l2_subdev *sd)
 				  V4L2_CID_TEST_PATTERN_RED + i, 0,
 				  IMX500_TEST_COLOUR_MAX, 1,
 				  IMX500_TEST_COLOUR_MAX);
+	}
+	if (priv->tensor_modes) {
+		priv->ev_bias = IMX500_EV_BIAS_DEFAULT;
+		v4l2_ctrl_new_std_menu(hdl, &imx500_v4l2_ctrl_ops,
+				       V4L2_CID_EXPOSURE_AUTO,
+				       V4L2_EXPOSURE_MANUAL, 0,
+				       V4L2_EXPOSURE_MANUAL);
+		v4l2_ctrl_new_int_menu(hdl, &imx500_v4l2_ctrl_ops,
+				       V4L2_CID_AUTO_EXPOSURE_BIAS,
+				       ARRAY_SIZE(imx500_ev_bias_menu) - 1,
+				       IMX500_EV_BIAS_DEFAULT,
+				       imx500_ev_bias_menu);
 	}
 
 	return hdl->error;
