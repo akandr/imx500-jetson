@@ -89,16 +89,6 @@ def tensor_info(table, output):
     return info
 
 
-def find_header(rows, kind, start=1):
-    for i in range(start, len(rows)):
-        valid, count, line_len, ap_size, net_id, tensor_type = HEADER.unpack_from(rows[i])
-        if (valid <= 1 and tensor_type == kind and 0 < line_len <= rows.shape[1]
-                and HEADER_SIZE + ap_size <= line_len):
-            return i, {"valid": bool(valid), "count": count, "line_len": line_len,
-                       "ap_size": ap_size, "network": net_id}
-    return None, None
-
-
 def network(rows, row, header):
     ap = rows[row, HEADER_SIZE:HEADER_SIZE + header["ap_size"]].tobytes()
     root = Table(ap, struct.unpack_from("<I", ap)[0])
@@ -108,12 +98,29 @@ def network(rows, row, header):
     raise ValueError("no parameters for network %d" % header["network"])
 
 
+def find_header(rows, kind, start=1):
+    for i in range(start, len(rows)):
+        valid, count, line_len, ap_size, net_id, tensor_type = HEADER.unpack_from(rows[i])
+        if not (valid <= 1 and tensor_type == kind and 0 < line_len <= rows.shape[1]
+                and HEADER_SIZE + ap_size <= line_len):
+            continue
+        header = {"valid": bool(valid), "count": count, "line_len": line_len,
+                  "ap_size": ap_size, "network": net_id}
+        try:
+            network(rows, i, header)
+        except (ValueError, IndexError, struct.error):
+            continue  # rows of the input tensor can start like a header
+        return i, header
+    return None, None
+
+
 def input_tensor(rows, row, header):
     net = network(rows, row, header)
     info = tensor_info(net.tables(10)[0], False)
     size = {d["index"]: (d["size"], d["size"] + d["padding"]) for d in info["dims"]}
     (w, ws), (h, hs), (c, _) = size[0], size[1], size[2]
-    body = rows[row + 1:, :header["line_len"]].reshape(-1)[:c * ws * hs]
+    end, _ = find_header(rows, 1, row + 1)
+    body = rows[row + 1:end, :header["line_len"]].reshape(-1)[:c * ws * hs]
     if body.size < c * ws * hs:
         raise ValueError("the frame holds %d of %d bytes of the input tensor"
                          % (body.size, c * ws * hs))
@@ -198,11 +205,15 @@ def main():
         return None, None, None, None
 
     k, rows, row, header = newest(0)
-    if header and not header["valid"]:
-        print("frame %d: the input tensor is not valid" % k)
-        header = None
+    t = None
+    if header and header["valid"]:
+        try:
+            t = input_tensor(rows, row, header)
+        except ValueError as e:
+            print("frame %d: %s" % (k, e))
     elif header:
-        t = input_tensor(rows, row, header)
+        print("frame %d: the input tensor is not valid" % k)
+    if t:
         data = t["data"]
         print("frame %d: input tensor %s, %dx%dx%d"
               % (k, t["name"], data.shape[1], data.shape[0], data.shape[2]))
@@ -211,9 +222,9 @@ def main():
             if t["signed"]:
                 data = data ^ 0x80
             Image.fromarray(data.squeeze()).save(args.input)
-    else:
+    elif not header:
         print("no input tensor")
-    if args.input and not header:
+    if args.input and not t:
         p.error("no valid input tensor to save")
 
     k, rows, row, header = newest(1)
