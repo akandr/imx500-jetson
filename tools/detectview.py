@@ -3,15 +3,18 @@
 # Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
 """Live page with the results of the network in the sensor. Runs on the board.
 
-  tools/detectview.py [--port 8083] [--threshold 0.5] [/dev/videoN]
+  tools/detectview.py [--port 8083] [--threshold 0.5] [--bbox-order xy]
+                      [/dev/videoN]
   tools/detectview.py --record FILE.gif [--seconds 5] [/dev/videoN]
 
-The page shows the image of mode 1 with the boxes of an object detection
-network or the best classes of a classification network. The task and the
-labels are read from the loaded network file in /lib/firmware, where
-Raspberry Pi packs them as network_intrinsics. A detection network has to
-have its post-processing built in. The sensor's auto exposure is switched
-on while the tool runs.
+The page shows the image of mode 1 with the result of the network: the
+boxes of an object detection network, the best classes of a classification
+network, the skeletons of PoseNet or the class areas of a segmentation
+network. The task and the labels are read from the loaded network file in
+/lib/firmware, where Raspberry Pi packs them as network_intrinsics. A
+detection network has to have its post-processing built in. The YOLO files
+of imx500-models carry no description and need --bbox-order xy. The
+sensor's auto exposure is switched on while the tool runs.
 
 --record writes the annotated frames to an animated GIF and exits. The
 button on the page writes detect-DATE-TIME.gif to the current directory.
@@ -41,6 +44,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import postprocess as pp  # noqa: E402
 from tensors import find_header, output_tensors  # noqa: E402
 
 W, IMAGE_H = 2016, 1520
@@ -50,6 +54,11 @@ X_SCALE, X_OFFSET = 4056 / 4032, 12 / 4032
 BLACK = 64
 GIF_WIDTH, GIF_FPS, GIF_COLOURS = 504, 10, 96
 COLOURS = ["#ffcc00", "#66ff66", "#66ccff", "#ff6699", "#ff9933", "#cc99ff"]
+# Lines of a skeleton, as pairs of keypoints.
+LIMBS = ((5, 6), (5, 7), (7, 9), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12), (11, 13), (13, 15),
+         (12, 14), (14, 16))
+KEYPOINT_MIN = 0.5
+MASK_ALPHA = 120
 
 # V4L2 ioctls and struct v4l2_buffer for a 64-bit kernel
 VIDIOC_REQBUFS, VIDIOC_QUERYBUF = 0xC0145608, 0xC0585609
@@ -112,40 +121,6 @@ def network_file():
     return info
 
 
-def detections(outs, info, threshold):
-    """Boxes of a network with the detection post-processing built in:
-    boxes as y0, x0, y1, x1, then scores, classes and the count."""
-    if len(outs) < 3 or outs[0]["data"].shape[-1] != 4:
-        return None
-    boxes = outs[0]["data"].reshape(-1, 4).copy()
-    scores = outs[1]["data"].reshape(-1)
-    classes = outs[2]["data"].reshape(-1)
-    cpu = info.get("cpu", {})
-    if cpu.get("bbox_order") == "xy":
-        boxes = boxes[:, [1, 0, 3, 2]]
-    if cpu.get("bbox_normalization") or boxes.max() > 2:
-        boxes /= np.array([info["size"][1], info["size"][0]] * 2, np.float32).clip(1)
-    found = []
-    for box, score, cls in zip(boxes, scores, classes):
-        if score >= threshold:
-            k = int(cls)
-            label = info["labels"][k] if k < len(info["labels"]) else str(k)
-            found.append((label, float(score), k, box))
-    return found
-
-
-def best_classes(outs, info, count=3):
-    v = outs[0]["data"].reshape(-1)
-    labels = info["labels"]
-    if len(labels) == v.size + 1:
-        labels = labels[1:]
-    if info.get("cpu", {}).get("softmax"):
-        e = np.exp(v - v.max())
-        v = e / e.sum()
-    order = np.argsort(v)[::-1][:count]
-    return [(labels[k] if k < len(labels) else str(k), float(v[k])) for k in order]
-
-
 def load_font(size):
     for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
@@ -159,37 +134,101 @@ def load_font(size):
 FONT = load_font(20)
 
 
-def text_size(draw, text):
-    box = draw.textbbox((0, 0), text, font=FONT)
-    return box[2] - box[0], box[3] - box[1] + 6
+def tag(draw, x, y, text, colour, font):
+    """A label above x, y, or below it at the top edge."""
+    box = draw.textbbox((0, 0), text, font=font)
+    tw, th = box[2] - box[0], box[3] - box[1] + 6
+    x, y = max(x, 0), max(y, 0)
+    ty = y - th if y >= th else y
+    draw.rectangle((x, ty, x + tw + 8, ty + th), fill=colour)
+    draw.text((x + 4, ty + 1), text, fill="#000000", font=font)
+    return tw + 8, th
+
+
+def draw(im, result, place, font=None, width=3):
+    """Draw a result on im and return it as text. place(x, y) gives the
+    pixel of a position in the network input."""
+    font = font or FONT
+    d = ImageDraw.Draw(im)
+    lines = []
+    kind = result[0] if result else ""
+    if kind == "boxes":
+        for label, score, k, (y0, x0, y1, x1) in result[1]:
+            colour = COLOURS[k % len(COLOURS)]
+            (x0, y0), (x1, y1) = place(x0, y0), place(x1, y1)
+            d.rectangle((x0, y0, x1, y1), outline=colour, width=width)
+            text = "%s %.0f%%" % (label, 100 * score)
+            tag(d, x0, y0, text, colour, font)
+            lines.append(text)
+    elif kind == "classes":
+        y = 8
+        for label, score in result[1]:
+            text = "%s %.2f" % (re.sub(r"^\d+:", "", label).split(",")[0], score)
+            box = d.textbbox((0, 0), text, font=font)
+            tw, th = box[2] - box[0], box[3] - box[1] + 6
+            d.rectangle((8, y, 16 + tw, y + th), fill="#000000")
+            d.text((12, y + 1), text, fill="#ffcc00", font=font)
+            y += th + 2
+            lines.append(text)
+    elif kind == "poses":
+        for score, kp in result[1]:
+            pts = [place(x, y) for y, x, _ in kp]
+            seen = kp[:, 2] >= KEYPOINT_MIN
+            for a, b in LIMBS:
+                if seen[a] and seen[b]:
+                    d.line((pts[a], pts[b]), fill=COLOURS[0], width=width)
+            r = width + 1
+            for (x, y), s in zip(pts, seen):
+                if s:
+                    d.ellipse((x - r, y - r, x + r, y + r), fill=COLOURS[1])
+            # nose, eyes and ears give the place of the face
+            face = [pts[i] for i in range(5) if seen[i]]
+            if len(face) >= 3:
+                cx = sum(x for x, _ in face) / len(face)
+                cy = sum(y for _, y in face) / len(face)
+                r = max(((x - cx) ** 2 + (y - cy) ** 2) ** 0.5 for x, y in face)
+                d.rectangle((cx - 1.3 * r, cy - 1.5 * r, cx + 1.3 * r, cy + 1.7 * r),
+                            outline=COLOURS[2], width=width)
+                tag(d, cx - 1.3 * r, cy - 1.5 * r, "face", COLOURS[2], font)
+        if result[1]:
+            lines.append("%d pose%s" % (len(result[1]), "" if len(result[1]) == 1 else "s"))
+    elif kind == "mask":
+        m, labels = result[1]
+        (x0, y0), (x1, y1) = place(0, 0), place(1, 1)
+        size = (int(round(x1 - x0)), int(round(y1 - y0)))
+        colours = np.array([[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in COLOURS], np.uint8)
+        layer = Image.fromarray(colours[m % len(COLOURS)]).resize(size, Image.NEAREST)
+        alpha = Image.fromarray(((m > 0) * MASK_ALPHA).astype(np.uint8)).resize(size, Image.NEAREST)
+        im.paste(layer, (int(round(x0)), int(round(y0))), alpha)
+        x = 8
+        for k in np.unique(m):
+            if k and (m == k).mean() >= 0.005:
+                text = labels[k] if k < len(labels) else str(k)
+                x += tag(d, x, 40, text, COLOURS[k % len(COLOURS)], font)[0] + 6
+                lines.append(text)
+    return ", ".join(lines)
+
+
+def result_of(outs, info, args):
+    """The result of the loaded network from its output tensors."""
+    if info.get("cpu", {}).get("post_processing"):
+        return None
+    if info["task"] == "classification":
+        return ("classes", pp.best_classes(outs, info))
+    if info["task"] == "pose estimation":
+        found = pp.poses(outs, args.threshold)
+        return ("poses", found) if found is not None else None
+    if info["task"] == "segmentation":
+        m = pp.class_map(outs)
+        return ("mask", (m, info["labels"] or pp.VOC)) if m is not None else None
+    found = pp.boxes(outs, info, args.threshold, args.bbox_order)
+    return ("boxes", found) if found is not None else None
 
 
 def annotate(rgb, result):
     im = Image.fromarray(rgb)
-    draw = ImageDraw.Draw(im)
-    lines = []
-    if result and result[0] == "boxes":
-        for label, score, k, (y0, x0, y1, x1) in result[1]:
-            colour = COLOURS[k % len(COLOURS)]
-            x0, x1 = ((x * X_SCALE - X_OFFSET) * PW for x in (x0, x1))
-            y0, y1 = y0 * PH, y1 * PH
-            draw.rectangle((x0, y0, x1, y1), outline=colour, width=3)
-            text = "%s %.0f%%" % (label, 100 * score)
-            tw, th = text_size(draw, text)
-            ty = y0 - th if y0 >= th else y0
-            draw.rectangle((x0, ty, x0 + tw + 8, ty + th), fill=colour)
-            draw.text((x0 + 4, ty + 1), text, fill="#000000", font=FONT)
-            lines.append(text)
-    elif result and result[0] == "classes":
-        y = 8
-        for label, score in result[1]:
-            text = "%s %.2f" % (re.sub(r"^\d+:", "", label).split(",")[0], score)
-            tw, th = text_size(draw, text)
-            draw.rectangle((8, y, 16 + tw, y + th), fill="#000000")
-            draw.text((12, y + 1), text, fill="#ffcc00", font=FONT)
-            y += th + 2
-            lines.append(text)
-    return im, ", ".join(lines)
+    text = draw(im, result, lambda x, y: ((x * X_SCALE - X_OFFSET) * PW, y * PH))
+    return im, text
 
 
 def preview(a, shift, gains):
@@ -286,14 +325,7 @@ def grab(args, info, height):
         row, header = find_header(rows, 1)
         if header and header["valid"]:
             try:
-                outs = output_tensors(rows, row, header)
-                if info.get("cpu", {}).get("post_processing"):
-                    result = None
-                elif info["task"] == "classification":
-                    result = ("classes", best_classes(outs, info))
-                else:
-                    found = detections(outs, info, args.threshold)
-                    result = ("boxes", found) if found is not None else None
+                result = result_of(output_tensors(rows, row, header), info, args)
                 st["ms"] = struct.unpack_from("<I", rows[0], 36)[0] / 1000
                 valid += 1
             except (ValueError, IndexError, struct.error):
@@ -410,6 +442,8 @@ def main():
     p.add_argument("--port", type=int, default=8083)
     p.add_argument("--threshold", type=float, default=0.5,
                    help="lowest score of a box, default 0.5")
+    p.add_argument("--bbox-order", choices=("xy", "yx"), default="",
+                   help="order of the box corners where the network file does not say")
     p.add_argument("--record", metavar="GIF", help="write a GIF and exit")
     p.add_argument("--seconds", type=float, default=5, help="length of the GIF")
     args = p.parse_args()
