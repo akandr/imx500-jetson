@@ -431,7 +431,9 @@ with the programmed values, pixel for pixel, and checks that the colour
 bars are vertical. It reads the sensor temperature, counts the frames
 Argus delivers where Argus is installed, and fails on any VI error in the
 kernel log. With the tensor overlay it also counts the frames with valid
-output tensors and checks the auto exposure.
+output tensors and checks the auto exposure. After the streams of modes
+2 and 3 it loads the smallest other network file of `/lib/firmware`,
+where there is one, and then the first network again.
 
 ## Notes
 

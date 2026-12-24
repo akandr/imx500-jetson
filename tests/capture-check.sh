@@ -19,7 +19,9 @@
 # With the tensors overlay the frame rate of the 4:3 modes stops at the
 # default and the 16:9 modes stay without tensor lines. The test
 # also counts the frames with valid output tensors and checks that the
-# sensor's auto exposure holds the image level and the frame rate.
+# sensor's auto exposure holds the image level and the frame rate. After
+# the 16:9 streams it loads the smallest other network file of
+# /lib/firmware and then the first network again.
 #
 # Needs v4l2-ctl and python3 with numpy.
 set -uo pipefail
@@ -244,6 +246,29 @@ check_auto() {
 # The buffers that reach the sink are counted. gst-launch exits with 0 when
 # Argus finds no camera.
 # check_argus <mode> <width> <height> <fps>
+# A stream in a mode without tensor lines must not block the next load.
+check_reload() {
+	local cur other="" size best=0 f
+
+	cur=$(readlink -f "/lib/firmware/$TENSORS")
+	for f in /lib/firmware/imx500_network*.rpk; do
+		[ -e "$f" ] && [ "$(readlink -f "$f")" != "$cur" ] || continue
+		size=$(stat -L -c %s "$f")
+		if [ -z "$other" ] || [ "$size" -lt "$best" ]; then
+			other=$(basename "$f")
+			best=$size
+		fi
+	done
+	if [ -z "$other" ]; then
+		echo "skip: network change, /lib/firmware holds one network file"
+	elif echo "$other" > "$node/network" 2>/dev/null &&
+	     echo "$TENSORS" > "$node/network" 2>/dev/null; then
+		echo "ok:   network change after a stream without tensor lines"
+	else
+		fail "network change after a stream without tensor lines"
+	fi
+}
+
 check_argus() {
 	local out got
 
@@ -291,6 +316,7 @@ check_pattern 3840 2160  18700000 112
 check_rate    1920 1080  default  60   240
 check_rate    1920 1080  69000000 69   276
 check_pattern 1920 1080  69000000 414
+[ -z "$TENSORS" ] || check_reload
 
 if [ -z "$RAW_ONLY" ] && gst-inspect-1.0 nvarguscamerasrc >/dev/null 2>&1; then
 	check_argus 0 4032 "$H0" 10
