@@ -272,8 +272,9 @@ only. The driver sets the data type of the tensor lines to RAW10, and the
 VI stores them as image lines.
 
 A header marks its tensor as valid in the frames with a new result. The
-driver leaves the input tensor out when a mode has too few lines for both.
-The lines of a mode are `active_h` in
+output tensors get the rows they need and the input tensor the other rows
+of the mode. In a mode with too few rows for both, the frame holds the
+first rows of the input tensor only. The lines of a mode are `active_h` in
 `dt/orin/tegra234-p3767-imx500-tensors-overlay.dts` less the image height.
 
 `tools/tensors.py` reads the tensors from a raw capture. It saves the
@@ -298,17 +299,46 @@ frame 19: output of ssdmobilenetv2fpnlite320x320_custom_pp_no_bg_mctq_Keras, net
 The tool prints the tensors as the network defines them. For this network
 they are 100 boxes, their scores, their class numbers and a count.
 
-With the SSD MobileNet file every second frame carries a new result at
-30 fps in mode 1, and every frame at 10 fps in mode 0.
+### Networks
+
+Four files of imx500-models were run. The table gives the frames that
+carry a new result.
+
+| File | Output tensors | Mode 1, 30 fps | Mode 0, 10 fps |
+|---|---|---|---|
+| `imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk` | 100 boxes | every second frame | every frame |
+| `imx500_network_yolov8n_pp.rpk` | 300 boxes | every fourth frame | every second frame |
+| `imx500_network_posenet.rpk` | keypoint maps of 23x31 cells | every frame | every frame |
+| `imx500_network_deeplabv3plus.rpk` | class map of 320x320 cells | every third frame | every second frame |
+
+The input tensor of SSD MobileNet fits into the tensor lines of both
+modes. Of the other three the frame holds a part.
+
+In a frame without a new result the firmware sends the tensor lines at
+the end of the frame. Every line of output tensors delays the last line
+by about 2 us, and the firmware cuts a frame that runs late. The Tegra VI
+flags a cut frame as an error. Frames arrived whole with up to 154 lines
+of output tensors in mode 1 and up to 60 in mode 0, over 1500 frames
+each. The driver warns when a network needs more. DeepLabV3+ needs 81
+lines in mode 0, and the VI flagged 6 of 600 frames there.
 
 ### Live view
 
 `tools/detectview.py` runs on the board and serves a web page with the
-image of mode 1 and the results drawn on it. An object detection network
-gets its boxes with label and score. A classification network gets its
-three best classes. The task and the labels come from the network file.
-Boxes are drawn for networks with the post-processing built in, such as
-the `_pp` files of imx500-models.
+image of mode 1 and the results drawn on it:
+
+| Task of the network | Drawing |
+|---|---|
+| object detection | boxes with label and score |
+| classification | the three best classes |
+| pose estimation (PoseNet) | skeletons, and a face box from the keypoints of nose, eyes and ears |
+| segmentation | class areas with a legend |
+
+The task and the labels come from the network file. Boxes are drawn for
+networks with the post-processing built in, such as the `_pp` files of
+imx500-models. The YOLO files carry no description. They need
+`--bbox-order xy` and get the COCO class names. `tools/postprocess.py`
+holds the decoders.
 
 ```
 python3 tools/detectview.py --threshold 0.5
@@ -317,9 +347,9 @@ python3 tools/detectview.py --threshold 0.5
 The page is at `http://<board address>:8083/` and is open to every host
 that reaches the board. `--record FILE.gif` writes the annotated frames
 to an animated GIF, and the page has a button for the same. The tool
-switches the auto exposure of the sensor on while it runs. It shows
-24 frames per second on the Orin Nano and needs python3 with numpy and
-PIL.
+switches the auto exposure of the sensor on while it runs. On the Orin
+Nano it shows 24 frames per second with SSD MobileNet or YOLOv8n and 20
+with PoseNet or DeepLabV3+. It needs python3 with numpy and PIL.
 
 ### Auto exposure
 
@@ -422,11 +452,15 @@ it took 6 ms.
 
 - The first load of a network file takes 32 s for each megabyte. The
   number of files the RP2040 keeps in its flash was not measured.
-- The tensor overlay was tested with three network files:
-  `imx500_network_inputtensoronly.rpk`,
-  `imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk` and
+- The tensor overlay was tested with six network files: the four of the
+  table above, `imx500_network_inputtensoronly.rpk` and
   `imx500_network_squeezenet1.0.rpk`. The output tensors were not
-  compared with a reference.
+  compared with a reference. Boxes, skeletons and class areas were
+  checked by eye against the scene.
+- A network with more than 154 lines of output tensors in mode 1, or more
+  than 60 in mode 0, loses frames. The section Networks has the numbers.
+- `tools/detectview.py` draws no results of HigherHRNet and of detection
+  networks without built-in post-processing.
 - Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
   the IMX500.
 - Auto exposure needs the firmware and a mode with tensor lines.
@@ -464,6 +498,12 @@ following work:
   [`imx500.py`](https://github.com/raspberrypi/picamera2/blob/main/picamera2/devices/imx500/imx500.py)
   of Raspberry Pi's picamera2, Copyright (c) 2021 Raspberry Pi,
   BSD-2-Clause. No code is taken from it.
+- The PoseNet decoder of `tools/postprocess.py` uses the method of
+  PersonLab (Papandreou et al., ECCV 2018). The tensor layout, the edges
+  of the skeleton and the clipping of the offsets follow
+  `posenet_decoder.cpp` in Sony's
+  [aitrios-rpi-application-module-library](https://github.com/SonySemiconductorSolutions/aitrios-rpi-application-module-library),
+  Copyright 2022 Google LLC, Apache-2.0.
 - The temperature register and the auto exposure registers with their
   units are documented in
   [`libcamera_image_sensor_register.h`](https://github.com/SonySemiconductorSolutions/senscord-rpicam-imx500/blob/main/public/component/libcamera_image/src/libcamera_image_sensor_register.h)
