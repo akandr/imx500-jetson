@@ -425,6 +425,29 @@ echo 620 | sudo tee /sys/module/imx500/parameters/wb_red
 In auto mode the sensor balances the colours of the network input, and
 the two parameters are unused.
 
+### Own networks
+
+A model becomes a network file in three steps: quantisation with Sony's
+Model Compression Toolkit, conversion with `imxconv-pt` of the
+`imx500-converter` package, and packaging with `imx500-package` of
+Raspberry Pi's `imx500-tools` package. The
+[AI Camera documentation](https://www.raspberrypi.com/documentation/accessories/ai-camera.html)
+of Raspberry Pi describes them. The first two steps run on a PC. The
+packager is an arm64 program and runs on the board with Java 17 or newer:
+
+```
+tools/get-packager.sh ~/imx500-tools
+~/imx500-tools/usr/bin/imx500-package -i packerOut.zip -o out
+sudo cp out/network.rpk /lib/firmware/imx500_network_own.rpk
+```
+
+The network input is the 8-bit pixel value, or that value less 128 when
+the input of the model is signed. A model with another normalisation of
+its input has to contain it. torchvision SqueezeNet 1.0 with the ImageNet
+normalisation folded into its first convolution went through these steps.
+Its class scores in the sensor follow the float model with a correlation
+of 0.998 over 360 frames.
+
 ## Orientation
 
 The sensor node in `dt/orin/tegra234-p3767-imx500-overlay.dts` takes two
@@ -487,7 +510,7 @@ mode 0 runs on JetPack 7, and 6 ms in mode 1.
 - Auto exposure needs the firmware and a mode with tensor lines. It
   switches together with the white balance of the network input.
 - One camera at a time.
-- `--dkms` and `--fast-i2c` ran on JetPack 7 only.
+- `--dkms`, `--fast-i2c` and `imx500-package` ran on JetPack 7 only.
 
 ## Origin and license
 
