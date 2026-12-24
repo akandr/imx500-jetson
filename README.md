@@ -381,6 +381,20 @@ switches the auto exposure of the sensor on while it runs. On the Orin
 Nano it shows 20 to 25 frames per second. It needs python3 with numpy and
 PIL.
 
+### GStreamer
+
+`tools/gstdetect.py` runs a GStreamer pipeline on 1008x760 frames that
+carry the boxes of a detection network as `GstAnalyticsRelationMeta`. The
+default pipeline draws them with the `objectdetectionoverlay` element of
+GStreamer and opens a window:
+
+```
+tools/gstdetect.py "videoconvert ! objectdetectionoverlay ! videoconvert ! autovideosink"
+```
+
+The script delivers 20 to 24 frames per second on the Orin Nano. It needs
+GStreamer 1.24. JetPack 6 has 1.20.
+
 ### Auto exposure
 
 In the modes with tensor lines the firmware of the sensor can set
