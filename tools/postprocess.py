@@ -5,6 +5,7 @@
   boxes()         object detection with the post-processing built in
   best_classes()  classification
   poses()         PoseNet
+  tag_poses()     HigherHRNet
   class_map()     segmentation
 
 Positions are fractions of the network input: 0 is its left or top edge, 1
@@ -15,6 +16,13 @@ poses() decodes the three PoseNet tensors by the method of PersonLab
 skeleton and the clipping of the offsets follow posenet_decoder.cpp in
 Sony's aitrios-rpi-application-module-library (Copyright 2022 Google LLC,
 Apache-2.0).
+
+tag_poses() groups the keypoint candidates of HigherHRNet by their tags, the
+method of associative embedding (Newell et al., NIPS 2017). The layout of
+the tensors, the order of the keypoints and the two thresholds follow
+postprocess_highernet.py in Raspberry Pi's picamera2 (Copyright (c) 2021
+Raspberry Pi, BSD-2-Clause). That file assigns candidates with the Hungarian
+method. This one takes the pairs in the order of their cost.
 """
 import heapq
 
@@ -53,6 +61,19 @@ REFINE_STEPS = 2
 # Second poses of one person score below 0.12 in recordings, people 0.25 and
 # more.
 POSE_MIN = 0.2
+# HigherHRNet: the order in which the keypoints join the poses, the rows and
+# columns of the heat map its positions count in, the largest tag distance
+# inside one person and the lowest score of a candidate.
+TAG_ORDER = (0, 1, 2, 3, 4, 5, 6, 11, 12, 7, 8, 9, 10, 13, 14, 15, 16)
+TAG_MAP = (144, 192)
+TAG_MAX = 1.0
+TAG_SCORE_MIN = 0.1
+# One peak of the heat map comes as several candidates in neighbouring cells.
+TAG_NMS = 3
+# Poses of noise score 0.05 or less in recordings, people 0.27 and more.
+TAG_POSE_MIN = 0.15
+# Keypoints of noise score up to 0.25 in recordings.
+TAG_KEYPOINT_MIN = 0.3
 
 
 def boxes(outs, info, threshold, order=""):
@@ -173,3 +194,44 @@ def poses(outs, threshold, limit=10):
     found = sorted((f for f in found if f[0] >= POSE_MIN), key=lambda f: -f[0])
     scale = np.array([STRIDE / ((h - 1) * STRIDE + 1), STRIDE / ((w - 1) * STRIDE + 1), 1], np.float32)
     return [(float(s), p * scale) for s, p in found]
+
+
+def tag_poses(outs, threshold, limit=10):
+    """Poses of HigherHRNet in the form of poses(). The network sends 30
+    candidates for each keypoint as three tensors: tag, position in the heat
+    map and score. Candidates with close tags are one person. A pose needs
+    one keypoint with a score of threshold or more. Its score is the mean
+    score of its 17 keypoints."""
+    if len(outs) < 3:
+        return None
+    tag, pos, val = (np.asarray(o["data"], np.float64) for o in outs[:3])
+    if not tag.shape == pos.shape == val.shape == (30, 17):
+        return None
+    rows, cols = TAG_MAP
+    people = []
+    for k in TAG_ORDER:
+        cand, cells = [], []
+        for i in np.argsort(-val[:, k], kind="stable"):
+            y, x = divmod(int(round(pos[i, k])), cols)
+            if val[i, k] > TAG_SCORE_MIN and all((y - cy) ** 2 + (x - cx) ** 2 > TAG_NMS ** 2
+                                                 for cy, cx in cells):
+                cand.append(int(i))
+                cells.append((y, x))
+        means = [sum(tags) / len(tags) for _, tags in people]
+        pairs = sorted((round(abs(tag[i, k] - m)) * 100 - val[i, k], i, j)
+                       for i in cand for j, m in enumerate(means) if abs(tag[i, k] - m) < TAG_MAX)
+        match, taken = {}, set()
+        for _, i, j in pairs:
+            if i not in match and j not in taken:
+                match[i] = j
+                taken.add(j)
+        for i in cand:
+            if i not in match:
+                people.append((np.zeros((17, 3), np.float32), []))
+                match[i] = len(people) - 1
+            kp, tags = people[match[i]]
+            y, x = divmod(int(round(pos[i, k])), cols)
+            kp[k] = (y + 0.5) / rows, (x + 0.5) / cols, val[i, k]
+            tags.append(tag[i, k])
+    found = [(float(kp[:, 2].mean()), kp) for kp, _ in people if kp[:, 2].max() >= threshold]
+    return sorted((f for f in found if f[0] >= TAG_POSE_MIN), key=lambda f: -f[0])[:limit]

@@ -363,7 +363,7 @@ image of mode 1 and the results drawn on it:
 |---|---|
 | object detection | boxes with label and score |
 | classification | the three best classes |
-| pose estimation (PoseNet) | skeletons, and a face box from the keypoints of nose, eyes and ears |
+| pose estimation (PoseNet, HigherHRNet) | skeletons, and a face box from the keypoints of nose, eyes and ears |
 | segmentation | class areas with a legend |
 
 The task and the labels come from the network file. Boxes are drawn for
@@ -380,8 +380,9 @@ The page is at `http://<board address>:8083/` and is open to every host
 that reaches the board. `--record FILE.gif` writes the annotated frames
 to an animated GIF, and the page has a button for the same. The tool
 switches the auto exposure of the sensor on while it runs. On the Orin
-Nano it shows 24 frames per second with SSD MobileNet or YOLOv8n and 20
-with PoseNet or DeepLabV3+. It needs python3 with numpy and PIL.
+Nano it shows 24 frames per second with SSD MobileNet or YOLOv8n, 25
+with HigherHRNet and 20 with PoseNet or DeepLabV3+. It needs python3 with
+numpy and PIL.
 
 ### Auto exposure
 
@@ -497,8 +498,8 @@ it took 6 ms.
   checked by eye against the scene.
 - A network with more than 154 lines of output tensors in mode 1, or more
   than 60 in mode 0, loses frames. The section Networks has the numbers.
-- `tools/detectview.py` draws no results of HigherHRNet and of detection
-  networks without built-in post-processing.
+- `tools/detectview.py` draws no results of detection networks without
+  built-in post-processing.
 - Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
   the IMX500.
 - Auto exposure needs the firmware and a mode with tensor lines.
@@ -541,6 +542,13 @@ following work:
   `posenet_decoder.cpp` in Sony's
   [aitrios-rpi-application-module-library](https://github.com/SonySemiconductorSolutions/aitrios-rpi-application-module-library),
   Copyright 2022 Google LLC, Apache-2.0.
+- The HigherHRNet decoder of `tools/postprocess.py` groups keypoints by
+  their tags, the method of associative embedding (Newell et al., NIPS
+  2017). The tensor layout, the order of the keypoints and two thresholds
+  follow
+  [`postprocess_highernet.py`](https://github.com/raspberrypi/picamera2/blob/main/picamera2/devices/imx500/postprocess_highernet.py)
+  of Raspberry Pi's picamera2, Copyright (c) 2021 Raspberry Pi,
+  BSD-2-Clause.
 - The temperature register and the auto exposure registers with their
   units are documented in
   [`libcamera_image_sensor_register.h`](https://github.com/SonySemiconductorSolutions/senscord-rpicam-imx500/blob/main/public/component/libcamera_image/src/libcamera_image_sensor_register.h)

@@ -9,12 +9,13 @@
 
 The page shows the image of mode 1 with the result of the network: the
 boxes of an object detection network, the best classes of a classification
-network, the skeletons of PoseNet or the class areas of a segmentation
-network. The task and the labels are read from the loaded network file in
-/lib/firmware, where Raspberry Pi packs them as network_intrinsics. A
-detection network has to have its post-processing built in. The YOLO files
-of imx500-models carry no description and need --bbox-order xy. The
-sensor's auto exposure is switched on while the tool runs.
+network, the skeletons of PoseNet and HigherHRNet or the class areas of a
+segmentation network. The task and the labels are read from the loaded
+network file in /lib/firmware, where Raspberry Pi packs them as
+network_intrinsics. A detection network has to have its post-processing
+built in. The YOLO files of imx500-models carry no description and need
+--bbox-order xy. The sensor's auto exposure is switched on while the tool
+runs.
 
 --record writes the annotated frames to an animated GIF and exits. The
 button on the page writes detect-DATE-TIME.gif to the current directory.
@@ -171,9 +172,10 @@ def draw(im, result, place, font=None, width=3):
             y += th + 2
             lines.append(text)
     elif kind == "poses":
+        low = result[2] if len(result) > 2 else KEYPOINT_MIN
         for score, kp in result[1]:
             pts = [place(x, y) for y, x, _ in kp]
-            seen = kp[:, 2] >= KEYPOINT_MIN
+            seen = kp[:, 2] >= low
             for a, b in LIMBS:
                 if seen[a] and seen[b]:
                     d.line((pts[a], pts[b]), fill=COLOURS[0], width=width)
@@ -217,7 +219,10 @@ def result_of(outs, info, args):
         return ("classes", pp.best_classes(outs, info))
     if info["task"] == "pose estimation":
         found = pp.poses(outs, args.threshold)
-        return ("poses", found) if found is not None else None
+        if found is not None:
+            return ("poses", found)
+        found = pp.tag_poses(outs, args.threshold)
+        return ("poses", found, pp.TAG_KEYPOINT_MIN) if found is not None else None
     if info["task"] == "segmentation":
         m = pp.class_map(outs)
         return ("mask", (m, info["labels"] or pp.VOC)) if m is not None else None
