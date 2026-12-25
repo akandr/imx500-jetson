@@ -1,0 +1,17 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ *
+ * Rows above the image height carry the output of the network in the
+ * sensor: 128 rows in the 4032 wide mode, 256 rows in the 2016 wide mode.
+ * The driver takes the number of rows from active_h. The highest frame
+ * rate leaves the blanking the sensor needs for inference.
+ */
+	mode0 {
+		active_h = "3168";
+		max_framerate = "10000000";
+	};
+
+	mode1 {
+		active_h = "1776";
+		max_framerate = "30000000";
+	};

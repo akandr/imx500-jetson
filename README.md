@@ -57,9 +57,11 @@ sudo ./install.sh
 sudo reboot
 ```
 
-For a camera in CAM1 run `sudo ./install.sh --cam1`. With `--dkms` the
-module is built by DKMS, and the DKMS hook of the kernel package builds it
-again. The options can be combined.
+For a camera in CAM1 run `sudo ./install.sh --cam1`. `--dual` is for a
+camera in each connector, as `/dev/video0` and `/dev/video1`. With
+`--dkms` the module is built by DKMS, and the DKMS hook of the kernel
+package builds it again. The options can be combined, except `--cam1`
+with `--dual`.
 
 The installer builds the module, merges the device-tree overlay onto a
 copy of the tree the board boots, and points the default entry of
@@ -523,7 +525,8 @@ mode 0 runs on JetPack 7, and 6 ms in mode 1.
   the IMX500.
 - Auto exposure needs the firmware and a mode with tensor lines. It
   switches together with the white balance of the network input.
-- One camera at a time.
+- `--dual` was not run with two cameras. The overlay compiles and merges
+  onto the device tree of the board.
 - `--dkms`, `--fast-i2c` and `imx500-package` ran on JetPack 7 only.
 
 ## Origin and license

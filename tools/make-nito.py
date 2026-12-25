@@ -103,7 +103,9 @@ def dt_modes():
     def prop(node, name):
         return int(open(node + "/" + name, "rb").read().rstrip(b"\0"))
 
-    nodes = sorted(glob.glob(DT_MODES, recursive=True),
+    nodes = sorted(glob.glob(DT_MODES, recursive=True))
+    # two cameras list the same modes
+    nodes = sorted((n for n in nodes if n.startswith(nodes[0].rsplit("/", 1)[0] + "/")),
                    key=lambda n: int(n.rsplit("mode", 1)[1]))
     return [(prop(n, "active_w"), prop(n, "active_h"),
              prop(n, "max_framerate") / 1e6) for n in nodes]

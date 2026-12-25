@@ -5,10 +5,11 @@
 # Installer for the IMX500 driver on a Jetson Orin Nano/NX devkit with
 # JetPack 6 or 7. Run on the board, then reboot.
 #
-#   sudo ./install.sh [--cam1] [--tensors] [--dkms] [--fast-i2c]
+#   sudo ./install.sh [--cam1 | --dual] [--tensors] [--dkms] [--fast-i2c]
 #   sudo ./install.sh --uninstall
 #
-# The camera is expected in CAM0, or in CAM1 with --cam1. With --tensors
+# The camera is expected in CAM0, or in CAM1 with --cam1. --dual is for a
+# camera in each connector and was not run on hardware. With --tensors
 # every frame carries the output of the network in the sensor in rows
 # after the image. This needs the firmware files, see the README. With
 # --dkms the module is built by DKMS and built again for a new kernel.
@@ -33,9 +34,10 @@ for arg in "$@"; do
 	--uninstall)	UNINSTALL=1 ;;
 	--tensors)	TENSORS=1 ;;
 	--cam1)		CAM=cam1- ;;
+	--dual)		CAM=dual- ;;
 	--dkms)		DKMS=1 ;;
 	--fast-i2c)	FAST_I2C=1 ;;
-	*)		echo "usage: $0 [--cam1] [--tensors] [--dkms] [--fast-i2c] | --uninstall" >&2; exit 2 ;;
+	*)		echo "usage: $0 [--cam1 | --dual] [--tensors] [--dkms] [--fast-i2c] | --uninstall" >&2; exit 2 ;;
 	esac
 done
 
@@ -77,6 +79,7 @@ case "$compat" in
 		BOARD=orin
 		DTS=dt/orin/tegra234-p3767-imx500-${CAM}overlay.dts
 		DTS_TENSORS=dt/orin/tegra234-p3767-imx500-tensors-overlay.dts
+		[ "$CAM" != dual- ] || DTS_TENSORS=dt/orin/tegra234-p3767-imx500-dual-tensors-overlay.dts
 		# Without an FDT line the board boots the tree it was flashed
 		# with. Flashing leaves a copy in /boot/dtb. Boards set up another
 		# way fall back to the running tree.
