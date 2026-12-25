@@ -231,7 +231,8 @@ modes 0 and 1 and stops their frame rate at the default:
 | 1 | 2016x1776 | 2016x1520 | 256 | 0.5 to 30 fps |
 
 Modes 2 and 3 stay as they are. They carry no tensor lines, and the
-network does not run in them.
+network does not run in them. `--tensor-node` is the other layout, see
+[Tensor node](#tensor-node).
 
 ### Loading
 
@@ -318,6 +319,34 @@ frame 19: output of ssdmobilenetv2fpnlite320x320_custom_pp_no_bg_mctq_Keras, net
 
 For this network the tensors are 100 boxes, their scores, their class
 numbers and a count.
+
+### Tensor node
+
+`sudo ./install.sh --tensor-node` puts the tensors on a second video
+node. The sensor sends them on virtual channel 1 of the CSI link. The
+image modes keep their size and inference runs in all four.
+
+| Node | Name | Frames |
+|---|---|---|
+| `/dev/video0` | `vi-output, imx500 9-001a` | image |
+| `/dev/video1` | `vi-output, imx500-dnn 9-001b` | 2560x256, the tensor rows of one sensor frame |
+
+With inference the modes run at 10, 30, 12 and 36 fps. The sensor
+streams while either node streams. A tensor frame is read like the rows
+of the layout above:
+
+```
+v4l2-ctl -d /dev/video1 --stream-mmap --stream-count=20 --stream-to=tensors.raw
+tools/tensors.py tensors.raw 2560 256 --save output.npz
+```
+
+`tools/detectview.py` finds the tensor node and draws its results on the
+image of any mode. With the eight networks of the table below no image
+frame was flagged in any mode. DeepLabV3+ had 9 % of the tensor frames
+flagged at 30 and 36 fps, none of them with a result. An input tensor
+that needs more rows than the output tensors leave free, as in the YOLO
+files, arrives cut. Starting the image node under a running tensor node
+costs one flagged frame.
 
 ### Networks
 
@@ -417,7 +446,8 @@ menu is 0 EV, entry 0 is -2 EV and entry 12 is +2 EV. After a step of
 1 EV the image settled in 0.7 s at 30 fps.
 
 In modes 2 and 3 the firmware does not regulate, and `exposure` and `gain`
-apply in both settings of `auto_exposure`.
+apply in both settings of `auto_exposure`. With the tensor node it
+regulates in all four modes.
 
 Argus controls exposure and gain and needs manual mode. It delivers the
 frames of both tensor modes, and the ISP treats the tensor lines as image
@@ -520,7 +550,8 @@ with the programmed values, pixel for pixel, and checks that the colour
 bars are vertical. It reads the sensor temperature, counts the frames
 Argus delivers and fails on any VI error in the kernel log. With the
 tensor overlay it also counts the frames with valid output tensors,
-checks the auto exposure and changes the network.
+checks the auto exposure and changes the network. With the tensor node
+it streams both nodes together in every mode.
 
 ## Notes
 
@@ -550,8 +581,11 @@ mode 0 runs on JetPack 7, and 6 ms in mode 1.
   in mode 0, the VI flags some frames as errors.
 - Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
   the IMX500.
-- Auto exposure needs the firmware and a mode with tensor lines. It
-  switches together with the white balance of the network input.
+- Auto exposure needs the firmware and a mode with tensor lines, or the
+  tensor node. It switches together with the white balance of the
+  network input.
+- `--tensor-node` ran on JetPack 7 in CAM1. `tools/gstdetect.py` needs
+  `--tensors`.
 - `--dual` ran with one camera, in CAM1.
 - `--dkms`, `--fast-i2c` and `imx500-package` ran on JetPack 7 only.
 
