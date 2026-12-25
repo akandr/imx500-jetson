@@ -166,6 +166,13 @@ enum imx500_dd_channel {
 #define IMX500_VBLANK_MIN_DNN		1117
 /* A tensor line carries at most this many bytes, as on the Raspberry Pi. */
 #define IMX500_TENSOR_LINE_MAX		2560
+/*
+ * tegracam ties a video node to an I2C client. The node for the tensors
+ * takes an address no device of the camera module answers at. Nothing is
+ * sent to it.
+ */
+#define IMX500_TENSORS_I2C_ADDR		0x1b
+#define IMX500_TENSORS_VC		1
 #define IMX500_TENSOR_LINES_MIN		4
 #define IMX500_NW_LINES_MAX		2046
 #define IMX500_ANA_GAIN_MAX		978
@@ -315,6 +322,17 @@ struct imx500 {
 	/* lines after the image in each mode, from active_h */
 	u32				tensor_lines[ARRAY_SIZE(imx500_frmfmt)];
 	bool				tensor_modes;
+	/*
+	 * Second video node, for the tensors on virtual channel 1, and the
+	 * lines of its frame. The sensor streams while either node does.
+	 */
+	struct i2c_client		*tensors;
+	struct tegracam_device		*tensors_tc;
+	struct camera_common_sensor_ops	tensors_ops;
+	struct camera_common_frmfmt	tensors_frmfmt;
+	u32				side_lines;
+	bool				image_on;
+	bool				tensors_on;
 	/* held for a load and for a stream start, in_use bars a load */
 	struct mutex			lock;
 	struct work_struct		load_work;
@@ -727,11 +745,17 @@ static int imx500_set_group_hold(struct tegracam_device *tc_dev, bool val)
 	return imx500_write_reg(tc_dev->s_data, IMX500_REG_GROUP_HOLD, val);
 }
 
-/* The firmware sets the exposure in modes with inference only. */
+/* Inference runs in a mode with tensor lines, or for the tensor node. */
+static bool imx500_dnn(struct imx500 *priv, unsigned int mode)
+{
+	return priv->tensor_lines[mode] ||
+	       (priv->side_lines && priv->nw_loaded);
+}
+
+/* The firmware sets the exposure with inference only. */
 static bool imx500_ae_active(struct imx500 *priv)
 {
-	return priv->auto_exposure &&
-	       priv->tensor_lines[priv->s_data->mode];
+	return priv->auto_exposure && imx500_dnn(priv, priv->s_data->mode);
 }
 
 static int imx500_set_gain(struct tegracam_device *tc_dev, s64 val)
@@ -781,7 +805,8 @@ static int imx500_set_gain(struct tegracam_device *tc_dev, s64 val)
 
 static u32 imx500_frame_length_min(struct imx500 *priv, unsigned int mode)
 {
-	return imx500_timings[mode].height + (priv->tensor_lines[mode] ?
+	return imx500_timings[mode].height +
+	       (priv->tensor_lines[mode] || priv->side_lines ?
 		IMX500_VBLANK_MIN_DNN : IMX500_VBLANK_MIN);
 }
 
@@ -960,22 +985,29 @@ static void imx500_clear_in_use(struct imx500 *priv)
 	mutex_unlock(&priv->ctrl_lock);
 }
 
-static int imx500_power_off(struct camera_common_data *s_data)
+/*
+ * Called with the lock held. Reset clears the firmware. A sensor with
+ * firmware stays in standby between streams.
+ */
+static void imx500_standby(struct imx500 *priv)
 {
-	struct imx500 *priv = s_data->priv;
-
-	mutex_lock(&priv->lock);
 	imx500_clear_in_use(priv);
-	/*
-	 * Reset clears the firmware. A sensor with firmware stays in standby
-	 * between streams.
-	 */
 	if (!priv->fw_loaded)
 		imx500_sensor_off(priv);
 	priv->streaming = false;
 	priv->frame_length = 0;
 	priv->long_exp_shift = 0;
 	priv->exposure = 0;
+}
+
+static int imx500_power_off(struct camera_common_data *s_data)
+{
+	struct imx500 *priv = s_data->priv;
+
+	mutex_lock(&priv->lock);
+	/* The tensor node may go on. */
+	if (!priv->tensors_on)
+		imx500_standby(priv);
 	s_data->power->state = SWITCH_OFF;
 	mutex_unlock(&priv->lock);
 
@@ -1082,7 +1114,7 @@ static int imx500_set_auto_exposure(struct imx500 *priv)
 	};
 	int err;
 
-	if (!priv->tensor_lines[s_data->mode])
+	if (!imx500_dnn(priv, s_data->mode))
 		return 0;
 
 	err = imx500_set_ae_limit(priv);
@@ -1108,7 +1140,7 @@ static int imx500_set_window(struct imx500 *priv)
 		{ IMX500_REG_DWP_AP_VC_VSIZE, 2, priv->window.height },
 	};
 
-	if (!priv->tensor_lines[priv->s_data->mode])
+	if (!imx500_dnn(priv, priv->s_data->mode))
 		return 0;
 
 	return imx500_write_regs(priv->s_data, regs, ARRAY_SIZE(regs));
@@ -1451,6 +1483,13 @@ static u32 imx500_scale_lines(u32 lines, u32 width, u32 tensors)
 	       clamp(tensors, 1U, lines - 1);
 }
 
+/* Bytes in a tensor line. The frame of the tensor node has its own width. */
+static u32 imx500_tensor_width(struct imx500 *priv, unsigned int mode)
+{
+	return priv->side_lines ? IMX500_TENSOR_LINE_MAX :
+				  priv->frmfmt[mode].size.width;
+}
+
 /*
  * Lines of the two tensor channels in a mode. The output channel gets the
  * lines its tensors need and the input channel the rest of the mode. With
@@ -1459,8 +1498,8 @@ static u32 imx500_scale_lines(u32 lines, u32 width, u32 tensors)
 static int imx500_tensor_layout(struct imx500 *priv, unsigned int mode,
 				u32 *in, u32 *out, u32 *in_full)
 {
-	u32 width = priv->frmfmt[mode].size.width;
-	u32 room = priv->tensor_lines[mode] - 2;
+	u32 width = imx500_tensor_width(priv, mode);
+	u32 room = (priv->side_lines ?: priv->tensor_lines[mode]) - 2;
 
 	*in_full = imx500_scale_lines(priv->nw_lines[0], width, 1);
 	*out = imx500_scale_lines(priv->nw_lines[1], width,
@@ -1550,6 +1589,14 @@ static int imx500_load_network(struct imx500 *priv, const char *name)
 	for (mode = 0; mode < ARRAY_SIZE(priv->frmfmt); mode++) {
 		u32 in, out, in_full;
 
+		if (priv->side_lines) {
+			if (imx500_tensor_layout(priv, mode, &in, &out,
+						 &in_full))
+				dev_warn(dev, "the tensor frame has too few lines for the output tensors\n");
+			else if (in < in_full)
+				dev_info(dev, "the tensor frame has no room for the input tensor\n");
+			break;
+		}
 		if (!priv->tensor_lines[mode] ||
 		    imx500_tensor_layout(priv, mode, &in, &out, &in_full))
 			continue;
@@ -1632,7 +1679,7 @@ static void imx500_load_work(struct work_struct *work)
 static int imx500_setup_inference(struct imx500 *priv)
 {
 	struct camera_common_data *s_data = priv->s_data;
-	u32 width = priv->frmfmt[s_data->mode].size.width;
+	u32 width = imx500_tensor_width(priv, s_data->mode);
 	u32 lines[IMX500_NUM_CH] = { 1, 0, 0, 1 };
 	unsigned int ch;
 	u32 in_full;
@@ -1642,7 +1689,7 @@ static int imx500_setup_inference(struct imx500 *priv)
 				   &lines[IMX500_CH_OUTPUT], &in_full);
 	if (err) {
 		dev_err(s_data->dev,
-			"the mode has too few lines for the output tensors\n");
+			"too few tensor lines for the output tensors\n");
 		return err;
 	}
 
@@ -1650,7 +1697,8 @@ static int imx500_setup_inference(struct imx500 *priv)
 		const struct imx500_reg regs[] = {
 			{ IMX500_REG_DD_X_OUT_SIZE(ch), 2, width },
 			{ IMX500_REG_DD_Y_OUT_SIZE(ch), 2, lines[ch] },
-			{ IMX500_REG_DD_VCID(ch), 1, 0 },
+			{ IMX500_REG_DD_VCID(ch), 1,
+			  priv->side_lines ? IMX500_TENSORS_VC : 0 },
 			{ IMX500_REG_DD_DT(ch), 1, IMX500_DD_DT_RAW10 },
 			{ IMX500_REG_DD_PACKING(ch), 1,
 			  IMX500_DD_PACKING_10BPP },
@@ -1681,28 +1729,30 @@ static int imx500_setup_inference(struct imx500 *priv)
 	return err;
 }
 
-/*
- * tegra-capture-vi waits 2.5 s for the first frame from the moment it calls
- * set_mode. Once that time ran out it drops every later frame. A load takes
- * longer, so a stream start does not wait for one.
- */
-static int imx500_set_mode(struct tegracam_device *tc_dev)
+/* Called with the lock held. */
+static int imx500_sensor_stop(struct imx500 *priv)
 {
-	struct imx500 *priv = tegracam_get_privdata(tc_dev);
+	int err;
+
+	priv->streaming = false;
+	err = imx500_write_table(priv, imx500_stop_stream);
+	imx500_clear_in_use(priv);
+
+	return err;
+}
+
+/* Called with the lock held and the sensor not streaming. */
+static int imx500_configure(struct imx500 *priv)
+{
+	struct tegracam_device *tc_dev = priv->tc_dev;
 	struct camera_common_data *s_data = tc_dev->s_data;
-	u32 tensor_lines = priv->tensor_lines[s_data->mode];
+	bool dnn = imx500_dnn(priv, s_data->mode);
 	int err = 0;
 
-	if (!mutex_trylock(&priv->lock)) {
-		dev_err(tc_dev->dev, "a network is loading\n");
-		return -EBUSY;
-	}
-
-	if (tensor_lines && !priv->nw_loaded) {
+	if (priv->tensor_lines[s_data->mode] && !priv->nw_loaded) {
 		dev_err(tc_dev->dev, "mode%u needs a network, none is loaded\n",
 			s_data->mode);
-		err = priv->load_err ? priv->load_err : -EAGAIN;
-		goto out;
+		return priv->load_err ? priv->load_err : -EAGAIN;
 	}
 
 	if (!priv->powered)
@@ -1712,10 +1762,10 @@ static int imx500_set_mode(struct tegracam_device *tc_dev)
 		err = imx500_write_reg(s_data, IMX500_REG_TEMP_CTRL, 0);
 	if (!err)
 		err = imx500_write_reg(s_data, IMX500_REG_IMAGE_ONLY_MODE,
-				       !tensor_lines);
+				       !dnn);
 	if (!err)
 		err = imx500_write_table(priv, imx500_common);
-	if (!err && tensor_lines)
+	if (!err && dnn)
 		err = imx500_setup_inference(priv);
 	if (!err)
 		err = imx500_write_table(priv, imx500_mode_table[s_data->mode]);
@@ -1737,8 +1787,46 @@ static int imx500_set_mode(struct tegracam_device *tc_dev)
 		priv->in_use = !err;
 		mutex_unlock(&priv->ctrl_lock);
 	}
-out:
+
+	return err;
+}
+
+/*
+ * tegra-capture-vi waits 2.5 s for the first frame from the moment it calls
+ * set_mode. Once that time ran out it drops every later frame. A load takes
+ * longer, so a stream start does not wait for one.
+ */
+static int imx500_set_mode(struct tegracam_device *tc_dev)
+{
+	struct imx500 *priv = tegracam_get_privdata(tc_dev);
+	int err;
+
+	if (!mutex_trylock(&priv->lock)) {
+		dev_err(tc_dev->dev, "a network is loading\n");
+		return -EBUSY;
+	}
+	/* The tensor node keeps the sensor streaming, in another mode perhaps. */
+	if (priv->streaming)
+		imx500_sensor_stop(priv);
+	err = imx500_configure(priv);
 	mutex_unlock(&priv->lock);
+
+	return err;
+}
+
+/* Called with the lock held. */
+static int imx500_sensor_start(struct imx500 *priv)
+{
+	int err;
+
+	if (priv->streaming)
+		return 0;
+
+	err = imx500_write_table(priv, imx500_start_stream);
+	if (err)
+		imx500_clear_in_use(priv);
+	else
+		priv->streaming = true;
 
 	return err;
 }
@@ -1748,11 +1836,10 @@ static int imx500_start_streaming(struct tegracam_device *tc_dev)
 	struct imx500 *priv = tegracam_get_privdata(tc_dev);
 	int err;
 
-	err = imx500_write_table(priv, imx500_start_stream);
-	if (!err)
-		priv->streaming = true;
-	else
-		imx500_clear_in_use(priv);
+	mutex_lock(&priv->lock);
+	err = imx500_sensor_start(priv);
+	priv->image_on = !err;
+	mutex_unlock(&priv->lock);
 
 	return err;
 }
@@ -1760,14 +1847,121 @@ static int imx500_start_streaming(struct tegracam_device *tc_dev)
 static int imx500_stop_streaming(struct tegracam_device *tc_dev)
 {
 	struct imx500 *priv = tegracam_get_privdata(tc_dev);
-	int err;
+	int err = 0;
 
-	priv->streaming = false;
-	err = imx500_write_table(priv, imx500_stop_stream);
-	imx500_clear_in_use(priv);
+	mutex_lock(&priv->lock);
+	priv->image_on = false;
+	if (!priv->tensors_on)
+		err = imx500_sensor_stop(priv);
+	mutex_unlock(&priv->lock);
 
 	return err;
 }
+
+/*
+ * The tensor node. The sensor sends the tensor lines on virtual channel 1
+ * in every stream once a network is loaded, and the node only tells the VI
+ * to capture them. Alone it streams the sensor in the mode last set on the
+ * image node.
+ */
+static int imx500_tensors_power_on(struct camera_common_data *s_data)
+{
+	struct imx500 *priv = s_data->priv;
+
+	flush_work(&priv->load_work);
+	s_data->power->state = SWITCH_ON;
+
+	return 0;
+}
+
+static int imx500_tensors_power_off(struct camera_common_data *s_data)
+{
+	s_data->power->state = SWITCH_OFF;
+
+	return 0;
+}
+
+static int imx500_tensors_set_mode(struct tegracam_device *tc_dev)
+{
+	struct imx500 *priv = tegracam_get_privdata(tc_dev);
+	int err = 0;
+
+	if (!mutex_trylock(&priv->lock)) {
+		dev_err(tc_dev->dev, "a network is loading\n");
+		return -EBUSY;
+	}
+	if (!priv->nw_loaded) {
+		dev_err(tc_dev->dev, "no network is loaded\n");
+		err = priv->load_err ? priv->load_err : -EAGAIN;
+	} else if (!priv->streaming) {
+		err = imx500_configure(priv);
+	}
+	mutex_unlock(&priv->lock);
+
+	return err;
+}
+
+static int imx500_tensors_start_streaming(struct tegracam_device *tc_dev)
+{
+	struct imx500 *priv = tegracam_get_privdata(tc_dev);
+	int err;
+
+	mutex_lock(&priv->lock);
+	err = imx500_sensor_start(priv);
+	priv->tensors_on = !err;
+	mutex_unlock(&priv->lock);
+
+	return err;
+}
+
+static int imx500_tensors_stop_streaming(struct tegracam_device *tc_dev)
+{
+	struct imx500 *priv = tegracam_get_privdata(tc_dev);
+	int err = 0;
+
+	mutex_lock(&priv->lock);
+	priv->tensors_on = false;
+	if (!priv->image_on) {
+		err = imx500_sensor_stop(priv);
+		/* The image node skipped this at its power off. */
+		if (priv->s_data->power->state == SWITCH_OFF)
+			imx500_standby(priv);
+	}
+	mutex_unlock(&priv->lock);
+
+	return err;
+}
+
+static const int imx500_tensors_fps[] = { 30 };
+
+static const u32 imx500_tensors_cid_list[] = {
+	TEGRA_CAMERA_CID_SENSOR_MODE_ID,
+};
+
+/* tegracam refuses a control list without a group hold operation. */
+static int imx500_tensors_set_group_hold(struct tegracam_device *tc_dev,
+					 bool val)
+{
+	return 0;
+}
+
+static struct tegracam_ctrl_ops imx500_tensors_ctrl_ops = {
+	.numctrls = ARRAY_SIZE(imx500_tensors_cid_list),
+	.ctrl_cid_list = imx500_tensors_cid_list,
+	.set_group_hold = imx500_tensors_set_group_hold,
+};
+
+static const struct camera_common_sensor_ops imx500_tensors_ops = {
+	.numfrmfmts = 1,
+	.power_on = imx500_tensors_power_on,
+	.power_off = imx500_tensors_power_off,
+	.parse_dt = imx500_parse_dt,
+	.power_get = imx500_power_get,
+	.power_put = imx500_power_put,
+	.set_mode = imx500_tensors_set_mode,
+	.start_streaming = imx500_tensors_start_streaming,
+	.stop_streaming = imx500_tensors_stop_streaming,
+};
 
 static struct camera_common_sensor_ops imx500_common_ops = {
 	.numfrmfmts = ARRAY_SIZE(imx500_frmfmt),
@@ -1788,6 +1982,48 @@ static struct camera_common_sensor_ops imx500_common_ops = {
  * A mode with an active_h above the image height carries tensor lines in
  * the rows after the image.
  */
+/* The frame of the tensor node, from the mode of the tensors child node. */
+static int imx500_parse_tensors(struct imx500 *priv, struct device *dev)
+{
+	struct device_node *np, *mode;
+	const char *w = NULL, *h = NULL;
+	u32 width = 0, height = 0;
+	unsigned int i;
+
+	np = of_get_child_by_name(dev->of_node, "tensors");
+	if (!np)
+		return 0;
+	mode = of_get_child_by_name(np, "mode0");
+	of_node_put(np);
+	if (mode) {
+		of_property_read_string(mode, "active_w", &w);
+		of_property_read_string(mode, "active_h", &h);
+		of_node_put(mode);
+	}
+
+	if (!w || !h || kstrtou32(w, 10, &width) || kstrtou32(h, 10, &height) ||
+	    width != IMX500_TENSOR_LINE_MAX ||
+	    height < IMX500_TENSOR_LINES_MIN || priv->tensor_modes) {
+		dev_err(dev, "tensors: mode0 must be %u wide and %u lines or more, with no tensor lines in the image modes\n",
+			IMX500_TENSOR_LINE_MAX, IMX500_TENSOR_LINES_MIN);
+		return -EINVAL;
+	}
+
+	priv->tensor_modes = true;
+	priv->side_lines = height;
+	priv->tensors_ops = imx500_tensors_ops;
+	priv->tensors_ops.frmfmt_table = &priv->tensors_frmfmt;
+	priv->tensors_frmfmt.size.width = width;
+	priv->tensors_frmfmt.size.height = height;
+	priv->tensors_frmfmt.framerates = imx500_tensors_fps;
+	priv->tensors_frmfmt.num_framerates = ARRAY_SIZE(imx500_tensors_fps);
+	/* the first entry is the rate at the blanking for tensors */
+	for (i = 0; i < ARRAY_SIZE(priv->frmfmt); i++)
+		priv->frmfmt[i].num_framerates = 1;
+
+	return 0;
+}
+
 static int imx500_parse_modes(struct imx500 *priv, struct device *dev)
 {
 	unsigned int i;
@@ -1827,7 +2063,7 @@ static int imx500_parse_modes(struct imx500 *priv, struct device *dev)
 		priv->frmfmt[i].num_framerates = 1;
 	}
 
-	return 0;
+	return imx500_parse_tensors(priv, dev);
 }
 
 static int imx500_board_setup(struct imx500 *priv)
@@ -2152,6 +2388,23 @@ static int imx500_probe(struct i2c_client *client)
 		dev_warn(dev, "no temperature reading (%ld)\n",
 			 PTR_ERR(hwmon));
 
+	if (priv->side_lines) {
+		struct i2c_board_info info = {
+			I2C_BOARD_INFO("imx500-dnn",
+				       IMX500_TENSORS_I2C_ADDR),
+			.platform_data = priv,
+		};
+
+		info.of_node = of_get_child_by_name(dev->of_node, "tensors");
+		priv->tensors = i2c_new_client_device(client->adapter, &info);
+		of_node_put(info.of_node);
+		if (IS_ERR(priv->tensors)) {
+			dev_warn(dev, "no tensor node (%ld)\n",
+				 PTR_ERR(priv->tensors));
+			priv->tensors = NULL;
+		}
+	}
+
 	if (priv->tensor_modes) {
 		priv->md5 = crypto_alloc_shash("md5", 0, 0);
 		if (IS_ERR(priv->md5)) {
@@ -2181,8 +2434,10 @@ static void imx500_remove(struct i2c_client *client)
 
 	priv->removing = true;
 	cancel_work_sync(&priv->load_work);
+	i2c_unregister_device(priv->tensors);
 	crypto_free_shash(priv->md5);
 	priv->fw_loaded = false;
+	priv->tensors_on = false;
 	imx500_power_off(s_data);
 	tegracam_v4l2subdev_unregister(priv->tc_dev);
 	tegracam_device_unregister(priv->tc_dev);
@@ -2220,7 +2475,100 @@ static struct i2c_driver imx500_i2c_driver = {
 #endif
 	.id_table = imx500_id,
 };
-module_i2c_driver(imx500_i2c_driver);
+
+static int imx500_tensors_probe(struct i2c_client *client)
+{
+	struct imx500 *priv = dev_get_platdata(&client->dev);
+	struct device *dev = &client->dev;
+	struct tegracam_device *tc_dev;
+	int err;
+
+	if (!priv)
+		return -ENODEV;
+
+	tc_dev = devm_kzalloc(dev, sizeof(*tc_dev), GFP_KERNEL);
+	if (!tc_dev)
+		return -ENOMEM;
+
+	tc_dev->client = client;
+	tc_dev->dev = dev;
+	strscpy(tc_dev->name, "imx500-dnn", sizeof(tc_dev->name));
+	tc_dev->dev_regmap_config = &sensor_regmap_config;
+	tc_dev->sensor_ops = &priv->tensors_ops;
+	tc_dev->tcctrl_ops = &imx500_tensors_ctrl_ops;
+
+	err = tegracam_device_register(tc_dev);
+	if (err)
+		return err;
+	tegracam_set_privdata(tc_dev, priv);
+
+	err = tegracam_v4l2subdev_register(tc_dev, true);
+	if (err) {
+		tegracam_device_unregister(tc_dev);
+		return err;
+	}
+	priv->tensors_tc = tc_dev;
+
+	return 0;
+}
+
+static void imx500_tensors_remove(struct i2c_client *client)
+{
+	struct imx500 *priv = dev_get_platdata(&client->dev);
+
+	tegracam_v4l2subdev_unregister(priv->tensors_tc);
+	tegracam_device_unregister(priv->tensors_tc);
+}
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+static int imx500_tensors_remove_int(struct i2c_client *client)
+{
+	imx500_tensors_remove(client);
+	return 0;
+}
+#endif
+
+static const struct i2c_device_id imx500_tensors_id[] = {
+	{ "imx500-dnn" },
+	{ }
+};
+
+static struct i2c_driver imx500_tensors_i2c_driver = {
+	.driver = {
+		.name = "imx500-dnn",
+	},
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+	.probe_new = imx500_tensors_probe,
+	.remove = imx500_tensors_remove_int,
+#else
+	.probe = imx500_tensors_probe,
+	.remove = imx500_tensors_remove,
+#endif
+	.id_table = imx500_tensors_id,
+};
+
+static int __init imx500_init(void)
+{
+	int err;
+
+	err = i2c_add_driver(&imx500_tensors_i2c_driver);
+	if (err)
+		return err;
+
+	err = i2c_add_driver(&imx500_i2c_driver);
+	if (err)
+		i2c_del_driver(&imx500_tensors_i2c_driver);
+
+	return err;
+}
+module_init(imx500_init);
+
+static void __exit imx500_exit(void)
+{
+	i2c_del_driver(&imx500_i2c_driver);
+	i2c_del_driver(&imx500_tensors_i2c_driver);
+}
+module_exit(imx500_exit);
 
 MODULE_FIRMWARE(IMX500_FW_LOADER_NAME);
 MODULE_FIRMWARE(IMX500_FW_MAIN_NAME);
