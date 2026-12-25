@@ -350,9 +350,10 @@ rows.
 
 In a frame without a new result the firmware sends the tensor lines at
 the end of the frame and cuts a frame that runs late. The Tegra VI
-rejects a cut frame. Frames arrived whole with up to 154 lines of output
+returns a cut frame with the error flag of the buffer. The image of such
+a frame is complete. Frames arrived whole with up to 154 lines of output
 tensors in mode 1 and up to 60 in mode 0. The driver warns when a network
-needs more. DeepLabV3+ needs 81 lines in mode 0, and the VI rejected 6 of
+needs more. DeepLabV3+ needs 81 lines in mode 0, and the VI flagged 6 of
 600 frames there.
 
 ### Live view
@@ -425,7 +426,7 @@ lines.
 
 ### Network input
 
-The network receives the whole image, scaled by the sensor, with the
+The network receives the image, scaled by the sensor, with the
 exposure and gain of the stream. The raw image carries no white balance.
 
 In manual mode the module parameters `wb_red` and `wb_blue` set the gains
@@ -440,6 +441,19 @@ echo 620 | sudo tee /sys/module/imx500/parameters/wb_red
 
 In auto mode the sensor balances the colours of the network input, and
 the two parameters are unused.
+
+### Inference window
+
+By default the network receives the whole pixel array, 4056x3040.
+`inference_window` selects a part of it as left, top, width and height:
+
+```
+echo "1014 760 2028 1520" | sudo tee /sys/bus/i2c/drivers/imx500/*-001a/inference_window
+```
+
+The sensor scales the window to the input size of the network. A write
+takes effect in a running stream. The live view and `gstdetect.py` place
+the results by the window.
 
 ### Own networks
 
@@ -519,8 +533,8 @@ mode 0 runs on JetPack 7, and 6 ms in mode 1.
 - The first load of a network file takes 32 to 45 s for each megabyte.
 - The output of the networks other than SqueezeNet and EfficientDet Lite0
   was checked by eye against the scene.
-- A network with more than 154 lines of output tensors in mode 1, or more
-  than 60 in mode 0, loses frames.
+- With more than 154 lines of output tensors in mode 1, or more than 60
+  in mode 0, the VI flags some frames as errors.
 - Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
   the IMX500.
 - Auto exposure needs the firmware and a mode with tensor lines. It

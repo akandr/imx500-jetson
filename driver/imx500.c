@@ -106,10 +106,13 @@
 #define IMX500_REG_AGCGAIN_MAX		0xd26e
 #define IMX500_REG_AELINE_LIMIT_F	0xd2b2
 #define IMX500_REG_AELINE_MAXSHT_LIMIT	0xd2b4
+/* the part of the pixel array the network sees */
 #define IMX500_REG_DWP_AP_VC_VOFF	0xd500
 #define IMX500_REG_DWP_AP_VC_HOFF	0xd502
 #define IMX500_REG_DWP_AP_VC_VSIZE	0xd504
 #define IMX500_REG_DWP_AP_VC_HSIZE	0xd506
+#define IMX500_PIXEL_ARRAY_WIDTH	4056
+#define IMX500_PIXEL_ARRAY_HEIGHT	3040
 #define IMX500_REG_NETWORK_SEL		0xd701
 #define IMX500_REG_ISP_MANUAL_MODE	0xd800
 #define IMX500_REG_COLOUR_BALANCE_R	0xd804
@@ -299,11 +302,12 @@ struct imx500 {
 	s64				gain;
 	bool				streaming;
 	/*
-	 * Held for the test pattern and auto exposure registers. A control
-	 * writes them while in_use is set, a stream start writes them and
-	 * sets in_use.
+	 * Held for the test pattern, auto exposure and inference window
+	 * registers. A control writes them while in_use is set, a stream
+	 * start writes them and sets in_use.
 	 */
 	struct mutex			ctrl_lock;
+	struct v4l2_rect		window;
 	u32				test_pattern;
 	u32				test_colour[4];
 	bool				auto_exposure;
@@ -1095,6 +1099,21 @@ static int imx500_set_auto_exposure(struct imx500 *priv)
 	return err;
 }
 
+static int imx500_set_window(struct imx500 *priv)
+{
+	const struct imx500_reg regs[] = {
+		{ IMX500_REG_DWP_AP_VC_HOFF, 2, priv->window.left },
+		{ IMX500_REG_DWP_AP_VC_VOFF, 2, priv->window.top },
+		{ IMX500_REG_DWP_AP_VC_HSIZE, 2, priv->window.width },
+		{ IMX500_REG_DWP_AP_VC_VSIZE, 2, priv->window.height },
+	};
+
+	if (!priv->tensor_lines[priv->s_data->mode])
+		return 0;
+
+	return imx500_write_regs(priv->s_data, regs, ARRAY_SIZE(regs));
+}
+
 static int imx500_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct tegracam_ctrl_handler *hdl =
@@ -1645,11 +1664,6 @@ static int imx500_setup_inference(struct imx500 *priv)
 			{ IMX500_REG_DD_OUTPUT_EN, 1, 1 },
 			{ IMX500_REG_DD_OUTPUT_EN + 1, 1, 1 },
 			{ IMX500_REG_DD_OUTPUT_EN + 2, 1, 1 },
-			/* the network sees the whole pixel array */
-			{ IMX500_REG_DWP_AP_VC_HOFF, 2, 0 },
-			{ IMX500_REG_DWP_AP_VC_VOFF, 2, 0 },
-			{ IMX500_REG_DWP_AP_VC_HSIZE, 2, 4056 },
-			{ IMX500_REG_DWP_AP_VC_VSIZE, 2, 3040 },
 			{ IMX500_REG_COLOUR_BALANCE_R, 2,
 			  clamp(wb_red, 1U, IMX500_COLOUR_BALANCE_MAX) },
 			{ IMX500_REG_COLOUR_BALANCE_GR, 2,
@@ -1718,6 +1732,8 @@ static int imx500_set_mode(struct tegracam_device *tc_dev)
 		err = imx500_set_test_pattern(priv);
 		if (!err)
 			err = imx500_set_auto_exposure(priv);
+		if (!err)
+			err = imx500_set_window(priv);
 		priv->in_use = !err;
 		mutex_unlock(&priv->ctrl_lock);
 	}
@@ -1987,6 +2003,51 @@ static ssize_t network_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(network);
 
+static ssize_t inference_window_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct imx500 *priv = to_camera_common_data(dev)->priv;
+	ssize_t len;
+
+	mutex_lock(&priv->ctrl_lock);
+	len = sysfs_emit(buf, "%d %d %u %u\n", priv->window.left,
+			 priv->window.top, priv->window.width,
+			 priv->window.height);
+	mutex_unlock(&priv->ctrl_lock);
+
+	return len;
+}
+
+/* Left, top, width and height in the 4056x3040 pixel array. */
+static ssize_t inference_window_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct imx500 *priv = to_camera_common_data(dev)->priv;
+	unsigned int left, top, width, height;
+	int err = 0;
+
+	if (sscanf(buf, "%u %u %u %u", &left, &top, &width, &height) != 4)
+		return -EINVAL;
+	if (!width || !height || left >= IMX500_PIXEL_ARRAY_WIDTH ||
+	    top >= IMX500_PIXEL_ARRAY_HEIGHT ||
+	    width > IMX500_PIXEL_ARRAY_WIDTH - left ||
+	    height > IMX500_PIXEL_ARRAY_HEIGHT - top)
+		return -EINVAL;
+
+	mutex_lock(&priv->ctrl_lock);
+	priv->window.left = left;
+	priv->window.top = top;
+	priv->window.width = width;
+	priv->window.height = height;
+	if (priv->in_use)
+		err = imx500_set_window(priv);
+	mutex_unlock(&priv->ctrl_lock);
+
+	return err ? err : count;
+}
+static DEVICE_ATTR_RW(inference_window);
+
 static umode_t imx500_attr_is_visible(struct kobject *kobj,
 				      struct attribute *attr, int n)
 {
@@ -1997,6 +2058,7 @@ static umode_t imx500_attr_is_visible(struct kobject *kobj,
 
 static struct attribute *imx500_attrs[] = {
 	&dev_attr_network.attr,
+	&dev_attr_inference_window.attr,
 	NULL
 };
 
@@ -2026,6 +2088,8 @@ static int imx500_probe(struct i2c_client *client)
 		return -ENOMEM;
 	mutex_init(&priv->lock);
 	mutex_init(&priv->ctrl_lock);
+	priv->window.width = IMX500_PIXEL_ARRAY_WIDTH;
+	priv->window.height = IMX500_PIXEL_ARRAY_HEIGHT;
 	spin_lock_init(&priv->name_lock);
 	INIT_WORK(&priv->load_work, imx500_load_work);
 

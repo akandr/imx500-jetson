@@ -19,7 +19,8 @@
 # With the tensors overlay the frame rate of the 4:3 modes stops at the
 # default and the 16:9 modes stay without tensor lines. The test
 # also counts the frames with valid output tensors and checks that the
-# sensor's auto exposure holds the image level and the frame rate. After
+# input tensor shows the inference window and that the sensor's auto
+# exposure holds the image level and the frame rate. After
 # the 16:9 streams it loads the smallest other network file of
 # /lib/firmware and then the first network again.
 #
@@ -34,7 +35,8 @@ for t in v4l2-ctl python3; do
 	command -v $t >/dev/null || { echo "ERROR: $t not installed" >&2; exit 2; }
 done
 
-node=$(ls -d /sys/bus/i2c/drivers/imx500/*-001a 2>/dev/null | head -1)
+node=$(v4l2-ctl -d "$DEV" --info 2>/dev/null | sed -n 's/.*imx500 \([0-9]*-001a\).*/\1/p')
+node=$(ls -d /sys/bus/i2c/drivers/imx500/${node:-*-001a} 2>/dev/null | head -1)
 [ -n "$node" ] || { echo "ERROR: imx500 driver not bound" >&2; exit 2; }
 HWMON=$(grep -lx imx500 /sys/class/hwmon/hwmon*/name 2>/dev/null | head -1)
 TOOLS=$(dirname "$(readlink -f "$0")")/../tools
@@ -61,6 +63,7 @@ restore() {
 	def=$(v4l2-ctl -d "$DEV" -l | sed -n 's/.*frame_rate.* default=\([0-9]*\).*/\1/p')
 	v4l2-ctl -d "$DEV" --set-ctrl=bypass_mode=0,override_enable=0${def:+,frame_rate=$def}
 	v4l2-ctl -d "$DEV" --set-ctrl=test_pattern=0${TENSORS:+,auto_exposure=1}
+	[ ! -e "$node/inference_window" ] || echo "0 0 4056 3040" > "$node/inference_window"
 	rm -rf "$TMP"
 }
 
@@ -203,6 +206,82 @@ check_tensors() {
 	fi
 }
 
+cat > "$TMP/window.py" <<'PY'
+import sys
+import numpy as np
+
+sys.path.insert(0, sys.argv[1])
+from tensors import find_header, input_tensor
+
+w, h = int(sys.argv[3]), int(sys.argv[4])
+image_h = {4032: 3040, 2016: 1520}[w]
+window = [int(v) for v in sys.argv[5:9]]
+frames = np.fromfile(sys.argv[2], dtype="<u2")
+frames = frames[:frames.size // (w * h) * w * h].reshape(-1, h, w)
+for f in frames[::-1]:
+    rows = (f[image_h:] >> 8).astype(np.uint8)
+    row, header = find_header(rows, 0)
+    if header and header["valid"]:
+        break
+else:
+    sys.exit("none")
+t = input_tensor(rows, row, header)
+grey = (t["data"] ^ 0x80 if t["signed"] else t["data"]).astype(float).mean(2)
+# green of the image, averaged over 4x4 Bayer cells
+g = (f[:image_h] >> 6).astype(float)
+g = (g[0::2, 1::2] + g[1::2, 0::2]) / 2
+g = g.reshape(g.shape[0] // 4, 4, g.shape[1] // 4, 4).mean((1, 3))
+
+
+def part(left, top, width, height):
+    """The part of the image that a window of the pixel array covers, at
+    the size of the input tensor."""
+    ny, nx = grey.shape
+    x = ((left + (np.arange(nx) + 0.5) * width / nx - 12) * w / 4032 / 8).astype(int)
+    y = ((top + (np.arange(ny) + 0.5) * height / ny) * image_h / 3040 / 8).astype(int)
+    return g[np.ix_(y.clip(0, g.shape[0] - 1), x.clip(0, g.shape[1] - 1))]
+
+
+def corr(a, b):
+    a, b = a - a.mean(), b - b.mean()
+    return (a * b).sum() / max(np.sqrt((a * a).sum() * (b * b).sum()), 1e-9)
+
+
+print("%.2f %.2f %.1f" % (corr(grey, part(*window)), corr(grey, part(0, 0, 4056, 3040)),
+                          part(*window).std()))
+PY
+
+# The input tensor has to show the part of the pixel array that the
+# inference window names.
+# check_window <width> <height>
+check_window() {
+	local w=$1 h=$2 win="1620 1216 2028 1520" r
+
+	if [ ! -e "$node/inference_window" ]; then
+		fail "no inference_window attribute"
+		return
+	fi
+	set_rate "$w" "$h" default
+	echo "$win" > "$node/inference_window"
+	timeout 60 v4l2-ctl -d "$DEV" --stream-mmap --stream-skip=6 --stream-count=6 \
+		--stream-to="$TMP/frames.raw" >/dev/null 2>&1
+	# shellcheck disable=SC2086
+	r=$(python3 "$TMP/window.py" "$TOOLS" "$TMP/frames.raw" "$w" "$h" $win 2>/dev/null)
+	rm -f "$TMP/frames.raw"
+	echo "0 0 4056 3040" > "$node/inference_window"
+	# shellcheck disable=SC2086
+	set -- $r
+	if [ -z "$1" ] || [ "$1" = none ]; then
+		fail "${w}x${h} inference window: no valid input tensor"
+	elif python3 -c "import sys; sys.exit(not $3 < 4)" 2>/dev/null; then
+		echo "skip: ${w}x${h} inference window, the scene is too flat"
+	elif python3 -c "import sys; sys.exit(not ($1 > 0.8 and $1 > $2))" 2>/dev/null; then
+		echo "ok:   ${w}x${h} inference window, input tensor matches the window ($1, whole array $2)"
+	else
+		fail "${w}x${h} inference window: input tensor matches the window with $1, the whole array with $2"
+	fi
+}
+
 cat > "$TMP/mean.py" <<'PY'
 import sys
 import numpy as np
@@ -297,6 +376,7 @@ if [ -z "$TENSORS" ]; then
 else
 	check_pattern 4032 "$H0" default 60
 	check_tensors 4032 "$H0" 6
+	check_window  4032 "$H0"
 	check_auto    4032 "$H0" 10 30
 fi
 check_rate    4032 "$H0" 500000   0.5  4
@@ -307,6 +387,7 @@ if [ -z "$TENSORS" ]; then
 else
 	check_pattern 2016 "$H1" default 180
 	check_tensors 2016 "$H1" 20
+	check_window  2016 "$H1"
 	check_auto    2016 "$H1" 30 60
 fi
 check_rate    2016 "$H1" 500000   0.5  4

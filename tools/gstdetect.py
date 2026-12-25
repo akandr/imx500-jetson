@@ -38,8 +38,8 @@ from gi.repository import GLib, Gst, GstAnalytics  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import postprocess as pp  # noqa: E402
-from detectview import (IMAGE_H, PH, PW, W, X_OFFSET, X_SCALE, ctl,  # noqa: E402
-                        network_file, preview)
+from detectview import (IMAGE_H, PH, PW, W, ctl, inference_window,  # noqa: E402
+                        network_file, placer, preview, sensor_node)
 from tensors import find_header, output_tensors  # noqa: E402
 
 RATE = 30
@@ -62,7 +62,8 @@ def main():
     if not m or int(m.group(1)) <= IMAGE_H:
         p.error("%s has no mode with tensor lines" % args.device)
     height = int(m.group(1))
-    info = network_file()
+    node = sensor_node(args.device)
+    info = network_file(node)
     ctl(args.device, "--set-ctrl", "bypass_mode=0,override_enable=0")
     ctl(args.device, "--set-ctrl", "auto_exposure=0")
 
@@ -104,10 +105,11 @@ def main():
         out = Gst.Buffer.new_wrapped(frame.tobytes())
         out.pts, out.dts, out.duration = buf.pts, buf.dts, buf.duration
         meta = GstAnalytics.buffer_add_analytics_relation_meta(out)
+        place = placer(inference_window(node))
         for label, score, _cls, (y0, x0, y1, x1) in state["boxes"]:
-            x0, x1 = ((v * X_SCALE - X_OFFSET) * PW for v in (x0, x1))
-            x, y = max(int(x0), 0), max(int(y0 * PH), 0)
-            w, h = min(int(x1), PW) - x, min(int(y1 * PH), PH) - y
+            (x0, y0), (x1, y1) = place(x0, y0), place(x1, y1)
+            x, y = max(int(x0), 0), max(int(y0), 0)
+            w, h = min(int(x1), PW) - x, min(int(y1), PH) - y
             if w > 0 and h > 0:
                 meta.add_od_mtd(GLib.quark_from_string(label), x, y, w, h, score)
         src.emit("push-buffer", out)

@@ -50,8 +50,8 @@ from tensors import find_header, output_tensors  # noqa: E402
 
 W, IMAGE_H = 2016, 1520
 PW, PH = W // 2, IMAGE_H // 2
-# The network sees 4056 pixels of a line, the image holds the middle 4032.
-X_SCALE, X_OFFSET = 4056 / 4032, 12 / 4032
+# The pixel array, and the part of a line the image holds.
+ARRAY_W, ARRAY_H, IMAGE_X0, IMAGE_W = 4056, 3040, 12, 4032
 BLACK = 64
 GIF_WIDTH, GIF_FPS, GIF_COLOURS = 504, 10, 96
 COLOURS = ["#ffcc00", "#66ff66", "#66ccff", "#ff6699", "#ff9933", "#cc99ff"]
@@ -97,9 +97,37 @@ def cpio_entries(data):
         pos = (start + size + 3) & ~3
 
 
-def network_file():
-    nodes = glob.glob("/sys/bus/i2c/drivers/imx500/*/network")
-    name = open(nodes[0]).read().strip() if nodes else ""
+def sensor_node(dev):
+    """The sysfs directory of the sensor behind a video device."""
+    m = re.search(r"imx500 (\d+-001a)", ctl(dev, "--info"))
+    nodes = glob.glob("/sys/bus/i2c/drivers/imx500/%s" % (m.group(1) if m else "*-001a"))
+    return nodes[0] if nodes else ""
+
+
+def inference_window(node):
+    """Left, top, width and height of the part of the pixel array the
+    network sees."""
+    try:
+        with open(node + "/inference_window") as f:
+            left, top, width, height = (int(v) for v in f.read().split())
+        return left, top, width, height
+    except (OSError, ValueError):
+        return 0, 0, ARRAY_W, ARRAY_H
+
+
+def placer(window, pw=None, ph=None):
+    """place(x, y): the preview pixel of a position in the network input."""
+    left, top, width, height = window
+    pw, ph = pw or PW, ph or PH
+    return lambda x, y: ((left + x * width - IMAGE_X0) * pw / IMAGE_W,
+                         (top + y * height) * ph / ARRAY_H)
+
+
+def network_file(node):
+    try:
+        name = open(node + "/network").read().strip()
+    except OSError:
+        name = ""
     path = os.path.realpath("/lib/firmware/" + name)
     info = {"name": os.path.basename(path), "task": "", "labels": [], "size": (0, 0)}
     try:
@@ -230,9 +258,12 @@ def result_of(outs, info, args):
     return ("boxes", found) if found is not None else None
 
 
-def annotate(rgb, result):
+def annotate(rgb, result, window=(0, 0, ARRAY_W, ARRAY_H)):
     im = Image.fromarray(rgb)
-    text = draw(im, result, lambda x, y: ((x * X_SCALE - X_OFFSET) * PW, y * PH))
+    place = placer(window)
+    if window != (0, 0, ARRAY_W, ARRAY_H):
+        ImageDraw.Draw(im).rectangle(place(0, 0) + place(1, 1), outline="#ffffff", width=1)
+    text = draw(im, result, place)
     return im, text
 
 
@@ -283,6 +314,7 @@ def save_gif():
 
 def grab(args, info, height):
     dev = args.device
+    node = sensor_node(dev)
     ctl(dev, "--set-ctrl", "bypass_mode=0,override_enable=0")
     ctl(dev, "--set-fmt-video=width=%d,height=%d,pixelformat=RG10" % (W, height))
     ctl(dev, "--set-ctrl", "auto_exposure=0")
@@ -335,7 +367,7 @@ def grab(args, info, height):
                 valid += 1
             except (ValueError, IndexError, struct.error):
                 pass
-        im, text = annotate(rgb, result)
+        im, text = annotate(rgb, result, inference_window(node))
         out = io.BytesIO()
         im.save(out, "JPEG", quality=85)
         now = time.time()
@@ -456,7 +488,7 @@ def main():
     m = re.search(r"Discrete %dx(\d+)" % W, ctl(args.device, "--list-formats-ext"))
     if not m or int(m.group(1)) <= IMAGE_H:
         p.error("%s has no mode with tensor lines" % args.device)
-    info = network_file()
+    info = network_file(sensor_node(args.device))
     st["network"], st["task"] = info["name"], info["task"]
     post = info.get("cpu", {}).get("post_processing")
     if post:
