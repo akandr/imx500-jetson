@@ -590,10 +590,9 @@ mode 0 runs on JetPack 7, and 6 ms in mode 1.
 - Auto exposure needs the firmware and a mode with tensor lines, or the
   tensor node. It switches together with the white balance of the
   network input.
-- `--tensor-node` ran on JetPack 7 in CAM1. `tools/gstdetect.py` needs
-  `--tensors`.
+- `--tensor-node` ran in CAM1. `tools/gstdetect.py` needs `--tensors`.
 - `--dual` ran with one camera, in CAM1.
-- `--dkms`, `--fast-i2c` and `imx500-package` ran on JetPack 7 only.
+- `imx500-package` ran on JetPack 7 only.
 
 ## Origin and license
 
