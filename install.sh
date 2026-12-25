@@ -26,19 +26,23 @@
 # Builds the module, merges the overlay onto a copy of the booted device
 # tree and points the default extlinux entry at that copy. The stock tree
 # and a backup of extlinux.conf stay in place. On JetPack 7 it also writes
-# an Argus tuning file and points nvargus-daemon at it.
+# an Argus tuning file and points nvargus-daemon at it. A service builds
+# the tuning from isp/imx500.isp at the next boot, when the camera answers.
+# --imx477-tuning keeps the copy of the IMX477 tuning.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 [ "$(id -u)" = 0 ] || { echo "ERROR: run with sudo" >&2; exit 1; }
 
 UNINSTALL=""
+OWN_TUNING=1
 TENSORS=""
 CAM=""
 DKMS=""
 FAST_I2C=1
 for arg in "$@"; do
 	case "$arg" in
+	--imx477-tuning) OWN_TUNING="" ;;
 	--uninstall)	UNINSTALL=1 ;;
 	--tensors)	TENSORS=rows ;;
 	--tensor-node)	TENSORS=node ;;
@@ -47,7 +51,7 @@ for arg in "$@"; do
 	--dkms)		DKMS=1 ;;
 	--fast-i2c)	;;
 	--slow-i2c)	FAST_I2C="" ;;
-	*)		echo "usage: $0 [--cam1 | --dual] [--tensors | --tensor-node] [--dkms] [--slow-i2c] | --uninstall" >&2; exit 2 ;;
+	*)		echo "usage: $0 [--cam1 | --dual] [--tensors | --tensor-node] [--dkms] [--slow-i2c] [--imx477-tuning] | --uninstall" >&2; exit 2 ;;
 	esac
 done
 
@@ -64,6 +68,8 @@ BASE_SRC=/boot/kernel-imx500-base.src
 NITO_DIR=/var/nvidia/nvcam/settings
 NITO=$NITO_DIR/imx500.nito
 NITO_CONF=/etc/systemd/system/nvargus-daemon.service.d/imx500-nito.conf
+TUNING_LIB=/usr/local/lib/imx500
+TUNING_UNIT=/etc/systemd/system/imx500-tuning.service
 [ -r "$EXT" ] || { echo "ERROR: $EXT not found; this installer selects the DTB through it" >&2; exit 1; }
 # Only the entry DEFAULT names is read and edited. Without DEFAULT that is
 # the first LABEL.
@@ -161,7 +167,10 @@ if [ -n "$UNINSTALL" ]; then
 	rmmod imx500 2>/dev/null || true
 	echo "removed the module and the files under /boot"
 	if [ -e "$NITO_CONF" ]; then
-		rm -f "$NITO_CONF" "$NITO"
+		systemctl disable imx500-tuning.service 2>/dev/null || true
+		rm -f "$NITO_CONF" "$NITO" "$NITO.pending" "$TUNING_UNIT"
+		rm -f "$TUNING_LIB/make-nito.py" "$TUNING_LIB/imx500.isp"
+		rmdir --ignore-fail-on-non-empty "$TUNING_LIB" 2>/dev/null || true
 		rmdir --ignore-fail-on-non-empty "$(dirname "$NITO_CONF")"
 		systemctl daemon-reload
 		echo "removed the Argus tuning file and the nvargus-daemon drop-in"
@@ -310,6 +319,34 @@ if grep -q "^# R39 " /etc/nv_tegra_release; then
 		python3 tools/make-nito.py -o "$NITO" "${modes[@]}"
 		mkdir -p "$(dirname "$NITO_CONF")"
 		printf '[Service]\nEnvironment=NVCAMERA_NITO_PATH=%s\n' "$NITO" > "$NITO_CONF"
+		rm -f "$NITO.pending"
+		if [ -n "$OWN_TUNING" ] && command -v gst-launch-1.0 >/dev/null; then
+			# Argus builds the tuning only with the camera open, so
+			# this runs once after the reboot.
+			install -D -m 755 tools/make-nito.py "$TUNING_LIB/make-nito.py"
+			install -m 644 isp/imx500.isp "$TUNING_LIB/imx500.isp"
+			cat > "$TUNING_UNIT" <<-EOF
+			[Unit]
+			Description=Argus tuning for the IMX500 from isp/imx500.isp
+			After=nvargus-daemon.service
+			ConditionPathExists=$NITO.pending
+
+			[Service]
+			Type=oneshot
+			ExecStartPre=/bin/sh -c 'for i in \$\$(seq 90); do [ -e /dev/video0 ] && exit 0; sleep 2; done; exit 1'
+			ExecStart=/usr/bin/python3 $TUNING_LIB/make-nito.py --override $TUNING_LIB/imx500.isp
+			ExecStartPost=/bin/rm -f $NITO.pending
+
+			[Install]
+			WantedBy=multi-user.target
+			EOF
+			touch "$NITO.pending"
+			systemctl enable imx500-tuning.service >/dev/null 2>&1
+			echo "the tuning from isp/imx500.isp is built at the next boot"
+		else
+			systemctl disable imx500-tuning.service 2>/dev/null || true
+			rm -f "$TUNING_UNIT"
+		fi
 		systemctl daemon-reload
 		if [ -e "$NITO_DIR/camera_overrides.isp" ]; then
 			echo "NOTE: $NITO_DIR/camera_overrides.isp is applied to every sensor."

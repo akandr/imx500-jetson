@@ -22,6 +22,11 @@ The camera films a monitor that plays video clips. The boxes, class areas
 and skeletons are the output of the network in the sensor, drawn by
 `tools/detectview.py`.
 
+Contents: [Status](#status), [Install](#install), [Capture](#capture),
+[Argus](#argus), [Neural network](#neural-network),
+[Jetson Nano](#jetson-nano), [Test](#test), [Limitations](#limitations),
+[Origin and license](#origin-and-license).
+
 ## Status
 
 Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768) with one camera,
@@ -192,19 +197,53 @@ gst-launch-1.0 nvarguscamerasrc sensor-mode=1 num-buffers=30 ! \
     nvjpegenc ! multifilesink location=frame_%02d.jpg
 ```
 
-NVIDIA ships no ISP tuning for the IMX500. The driver uses the tuning of
-the IMX477, a sensor with the same 4056x3040 pixels of 1.55 um.
+NVIDIA ships no ISP tuning for the IMX500. `isp/imx500.isp` holds white
+points and colour matrices for it, measured with a ColorChecker under
+four light sources.
 
-On JetPack 6 the overlay selects that tuning with its `badge` property.
-On JetPack 7 the installer runs `tools/make-nito.py`. The tool copies the
-IMX477 tuning file of the board to
-`/var/nvidia/nvcam/settings/imx500.nito` and replaces its mode list with
-the modes of this driver. The installer then adds a drop-in that sets
-`NVCAMERA_NITO_PATH` for `nvargus-daemon`. The variable applies to every
-camera Argus opens.
+| Board | Tuning after `install.sh` |
+|---|---|
+| Orin, JetPack 7 | generic tuning of Argus with `isp/imx500.isp` |
+| Orin, JetPack 6 | IMX477, a sensor with the same pixel array |
+| Nano | generic tuning of L4T r32 |
 
-Argus does not start with a `camera_overrides.isp` in
-`/var/nvidia/nvcam/settings` that was written for another sensor.
+On JetPack 7 Argus reads the tuning from a NITO file. The installer
+copies the IMX477 file of the board to
+`/var/nvidia/nvcam/settings/imx500.nito` with the modes of this driver
+and sets `NVCAMERA_NITO_PATH` for `nvargus-daemon`. The variable applies
+to every camera Argus opens. At the next boot a service runs
+`tools/make-nito.py --override isp/imx500.isp` once. The tool lets Argus
+build its generic tuning with the override file and puts the result into
+`imx500.nito`. `--imx477-tuning` keeps the IMX477 copy.
+
+On the Nano the file is installed by hand:
+
+```
+sudo cp isp/imx500.isp /var/nvidia/nvcam/settings/camera_overrides.isp
+sudo rm -f /var/nvidia/nvcam/settings/nvcam_cache_*.bin
+sudo systemctl restart nvargus-daemon
+```
+
+A `camera_overrides.isp` written for another sensor stops Argus.
+
+![ColorChecker through the ISP of the Orin with three tunings](docs/chart-isp-orin.jpg)
+
+Orin, JetPack 7.
+
+![ColorChecker through the ISP of the Nano, generic tuning and override file](docs/chart-isp-nano.jpg)
+
+Nano.
+
+Mean CIE76 delta E of the 18 colour patches at equal lightness:
+
+| Board | Light | Generic tuning | IMX477 tuning | `isp/imx500.isp` |
+|---|---|---|---|---|
+| Orin | neutral | 11.4 | 6.3 | 4.5 |
+| Orin | neutral and 4000 K | 9.9 | 7.9 | 4.8 |
+| Nano | warm | 14.5 | | 4.9 |
+| Nano | 4000 K | 9.6 | | 6.2 |
+| Nano | neutral | 15.7 | | 3.9 |
+| Nano | cool | 11.4 | | 4.9 |
 
 ## Neural network
 
@@ -254,25 +293,16 @@ echo imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk |
     sudo tee /sys/bus/i2c/drivers/imx500/*/network
 ```
 
-The data goes to the sensor through the RP2040 of the camera module, at
-32 to 45 s for each megabyte over I2C. The RP2040 saves the blocks in its
+The data goes to the sensor through the RP2040 of the camera module.
+Over I2C a megabyte takes about 30 s. The RP2040 keeps the blocks in its
 flash and sends them from there the next time, at 0.6 s for each
-megabyte. On the camera tested the flash holds 1536 blocks of 8183 bytes,
-and a saved block replaces a random one. A file loses blocks to later
-uploads and to its own, and its next loads send them again:
+megabyte. The flash holds 12 MiB, and a new block replaces a random one,
+so the first loads of a file get shorter: EfficientDet Lite0 (3.7 MB)
+took 157 s, 33 s, 9 s, 5 s and 4 s. The kernel log gives the number of
+blocks sent over I2C.
 
-| Load of EfficientDet Lite0 (3718 kB, 458 blocks) | Blocks over I2C | Time |
-|---|---|---|
-| first | 425 | 157.1 s |
-| second | 76 | 32.7 s |
-| third | 10 | 8.8 s |
-| fourth | 3 | 5.3 s |
-| fifth | 1 | 3.8 s |
-
-The kernel log gives the number of blocks with every load. The loads of
-the table ran at the bus speed of the board, 0.37 s for a block. The
-installer sets the I2C bus of the camera connectors to 1 MHz, and a block
-takes 0.24 s. `--slow-i2c` keeps the speed of the board.
+The installer sets the I2C bus of the camera connectors to 1 MHz.
+`--slow-i2c` keeps the speed of the board.
 
 The cache needs MD5 in the kernel (`CONFIG_CRYPTO_MD5`). Without it every
 load goes over I2C.
@@ -348,11 +378,8 @@ tools/tensors.py tensors.raw 2560 256 --save output.npz
 
 `tools/detectview.py` finds the tensor node and draws its results on the
 image of any mode. With the eight networks of the table below no image
-frame was flagged in any mode. DeepLabV3+ had 9 % of the tensor frames
-flagged at 30 and 36 fps, none of them with a result. An input tensor
-that needs more rows than the output tensors leave free, as in the YOLO
-files, arrives cut. Starting the image node under a running tensor node
-costs one flagged frame.
+frame was flagged in any mode. An input tensor that needs more rows than
+the output tensors leave free, as in the YOLO files, arrives cut.
 
 ### Networks
 
@@ -377,18 +404,15 @@ over 360 frames. Each of 574 boxes of EfficientDet Lite0 has a box of the
 same class in the output of the `effdet` model, with a median IoU of
 0.92.
 
-The input tensors of SSD MobileNet and EfficientDet Lite0 fit into the
-tensor lines of both modes. The input tensor of HigherHRNet fits into
-those of mode 1. Of the other input tensors the frame holds the first
-rows.
+With `--tensors` the input tensors of SSD MobileNet and EfficientDet
+Lite0 fit into the tensor lines of both modes, and the input tensor of
+HigherHRNet into those of mode 1. Of the other input tensors the frame
+holds the first rows.
 
-In a frame without a new result the firmware sends the tensor lines at
-the end of the frame and cuts a frame that runs late. The Tegra VI
-returns a cut frame with the error flag of the buffer. The image of such
-a frame is complete. Frames arrived whole with up to 154 lines of output
-tensors in mode 1 and up to 60 in mode 0. The driver warns when a network
-needs more. DeepLabV3+ needs 81 lines in mode 0, and the VI flagged 6 of
-600 frames there.
+The Tegra VI flags some frames as errors when a network sends more than
+154 lines of output tensors in mode 1 or more than 60 in mode 0. The
+image of such a frame is complete. The driver warns at the load.
+DeepLabV3+ needs 81 lines in mode 0, and 6 of 600 frames were flagged.
 
 ### Live view
 
@@ -558,20 +582,15 @@ With `--tensors` every mode carries tensor rows:
 | 3 | 1920x1896 | 1920x1080 | 816 | 6 to 36 fps |
 
 Modes 0, 1 and 3 have room for the input tensor of the eight tested
-networks, mode 2 for some of them. Mode 2 gave VI errors with 336 rows.
-DeepLabV3+, HigherHRNet, YOLOv8n and PoseNet streamed 300 to 1080 frames
-in each mode with no frame missing and no VI error.
+networks, mode 2 for some of them.
 
-- The tensor node is not available. With an overlay for it the second
-  video node delivered frames without tensor lines, and the image node
-  lost frames.
+- The tensor node is not available. The VI of the Tegra X1 does not
+  separate virtual channel 1.
 - The lowest frame rate is 6 fps and the longest exposure 166 ms. The VI
-  of the Tegra X1 drops a frame that takes more than 200 ms. Frames
-  arrived at 5 fps and none at 4.8 fps.
+  drops a frame that takes more than 200 ms.
 - The I2C adapter takes messages of up to 4096 bytes, one byte short of
-  half a block for the flash of the RP2040. A block that is not in the
-  flash goes to the sensor directly and is not saved. PoseNet (1661 kB)
-  loaded in 16.1 s with 140 blocks over I2C at 1 MHz.
+  a write to the flash of the RP2040. A block that is not in the flash
+  goes to the sensor directly and is not saved.
 - `tools/detectview.py` shows 8 frames per second.
 
 ### Image and tensors as two devices
@@ -598,20 +617,14 @@ sudo tests/capture-check.sh
 sudo tests/reload-check.sh
 ```
 
-The first script measures the frame rate of each mode at the default and the
-highest setting, and of modes 0 and 1 at the lowest, and checks that no
-frame is missing. It compares a frame of the solid-colour test pattern
-with the programmed values, pixel for pixel, and checks that the colour
-bars are vertical. It reads the sensor temperature, counts the frames
-Argus delivers and fails on any VI error in the kernel log. With the
-tensor overlay it also counts the frames with valid output tensors,
-checks the auto exposure and changes the network. With the tensor node
-it streams both nodes together in every mode.
+`capture-check.sh` checks every mode: frame rate at the default and the
+highest setting with no frame missing, the solid-colour test pattern
+pixel for pixel, the sensor temperature, the frames Argus delivers and
+the kernel log for VI errors. With a tensor layout it also checks the
+output tensors, the auto exposure and a change of network.
 
-The second script removes the module and loads it again three times,
-with no stream open. After each load the exposure and frame rate controls
-have to hold their defaults, and a stream with `override_enable` set has
-to run at the default frame rate.
+`reload-check.sh` removes and loads the module three times and checks
+the control defaults and the frame rate after each load.
 
 ## Notes
 
@@ -634,13 +647,11 @@ mode 0 runs on JetPack 7, and 6 ms in mode 1.
 
 ## Limitations
 
-- The first load of a network file takes about 30 s for each megabyte.
 - The output of the networks other than SqueezeNet and EfficientDet Lite0
   was checked by eye against the scene.
-- With more than 154 lines of output tensors in mode 1, or more than 60
-  in mode 0, the VI flags some frames as errors.
-- Argus uses the ISP tuning of the IMX477. Colours are not calibrated for
-  the IMX500.
+- With the IMX477 tuning frames turn magenta towards the edges.
+  `isp/imx500.isp` was measured on one camera and is not tested on
+  JetPack 6.
 - Auto exposure needs the firmware and a mode with tensor lines, or the
   tensor node. It switches together with the white balance of the
   network input.
@@ -702,7 +713,8 @@ following work:
   Linux, Copyright NVIDIA Corporation, GPL-2.0.
 
 The Argus tuning file is built on the board from the file NVIDIA installs
-there. This repository holds no NVIDIA tuning data.
+there and from the configuration Argus writes. This repository holds no
+NVIDIA tuning data.
 
 The animations at the top show parts of `classroom.mp4` and
 `driver-action-recognition.mp4` from Intel's
