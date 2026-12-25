@@ -215,8 +215,12 @@ def main():
         print("frame %d: the input tensor is not valid" % k)
     if t:
         data = t["data"]
-        print("frame %d: input tensor %s, %dx%dx%d"
-              % (k, t["name"], data.shape[1], data.shape[0], data.shape[2]))
+        inv = 1 / t["scale"] if t["scale"] else 0
+        print("frame %d: input tensor %s, %dx%dx%d, %s, step %s"
+              % (k, t["name"], data.shape[1], data.shape[0], data.shape[2],
+                 "signed" if t["signed"] else "unsigned",
+                 "1/%d" % round(inv) if abs(inv - round(inv)) < 1e-6 and inv >= 1
+                 else "%g" % t["scale"]))
         if args.input:
             from PIL import Image
             if t["signed"]:

@@ -441,6 +441,19 @@ echo 620 | sudo tee /sys/module/imx500/parameters/wb_red
 In auto mode the sensor balances the colours of the network input, and
 the two parameters are unused.
 
+A network file sets a gain and an offset for each channel of the network
+input. `tools/netinput.py` prints them and writes a copy for another
+mean and standard deviation, by default the ImageNet values:
+
+```
+tools/netinput.py imx500_network_mnasnet1.0.rpk mnasnet_norm.rpk --step 1/32
+```
+
+`tools/tensors.py` prints the step of the input tensor. The published
+MnasNet 1.0 file sets gain 1 and offset -128. Its class scores follow
+torchvision MnasNet 1.0 with a correlation of 0.85 over 180 frames. The
+scores of the copy follow it with 0.99.
+
 ### Inference window
 
 By default the network receives the whole pixel array, 4056x3040.
@@ -470,9 +483,10 @@ tools/get-packager.sh ~/imx500-tools
 sudo cp out/network.rpk /lib/firmware/imx500_network_own.rpk
 ```
 
-The network input is the 8-bit pixel value, or that value less 128 when
-the input of the model is signed. A model with another normalisation of
-its input has to contain it. torchvision SqueezeNet 1.0 with the ImageNet
+The packaged file gives the network the 8-bit pixel value, or that
+value less 128 when the input of the model is signed. Another
+normalisation goes into the model, or into the file with
+`tools/netinput.py`. torchvision SqueezeNet 1.0 with the ImageNet
 normalisation folded into its first convolution went through these steps.
 Its class scores in the sensor follow the float model with a correlation
 of 0.998 over 360 frames.
