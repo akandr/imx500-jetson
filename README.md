@@ -574,6 +574,23 @@ in each mode with no frame missing and no VI error.
   loaded in 16.1 s with 140 blocks over I2C at 1 MHz.
 - `tools/detectview.py` shows 8 frames per second.
 
+### Image and tensors as two devices
+
+`tools/split.py` writes the frames of mode 1 to two v4l2loopback devices:
+the image as RGB3 at 1008x760 and the tensor rows as Y16.
+
+```
+sudo apt install v4l2loopback-dkms
+sudo modprobe v4l2loopback devices=2 video_nr=10,11
+tools/split.py --image /dev/video10 --tensors /dev/video11 &
+v4l2-ctl -d /dev/video11 --stream-mmap --stream-count=4 --stream-to=t.raw
+tools/tensors.py t.raw 2016 784 --image-height 0
+```
+
+On the Nano with v4l2loopback 0.10 the tensor device carried 30 frames
+per second and the image device 15. GStreamer read the image device with
+`v4l2src`.
+
 ## Test
 
 ```
