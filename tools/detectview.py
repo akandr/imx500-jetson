@@ -20,8 +20,11 @@ runs.
 --record writes the annotated frames to an animated GIF and exits. The
 button on the page writes detect-DATE-TIME.gif to the current directory.
 
+The tensors are read from the rows after the image, or from the tensor
+node where the sensor has one.
+
 The page is served to every host that reaches the board.
-Needs the tensor overlay, numpy and PIL.
+Needs a tensor overlay, numpy and PIL.
 """
 import argparse
 import fcntl
@@ -49,6 +52,7 @@ import postprocess as pp  # noqa: E402
 from tensors import find_header, output_tensors  # noqa: E402
 
 W, IMAGE_H = 2016, 1520
+TENSOR_W = 2560
 PW, PH = W // 2, IMAGE_H // 2
 # The pixel array, and the part of a line the image holds.
 ARRAY_W, ARRAY_H, IMAGE_X0, IMAGE_W = 4056, 3040, 12, 4032
@@ -66,6 +70,7 @@ VIDIOC_REQBUFS, VIDIOC_QUERYBUF = 0xC0145608, 0xC0585609
 VIDIOC_QBUF, VIDIOC_DQBUF = 0xC058560F, 0xC0585611
 VIDIOC_STREAMON, VIDIOC_STREAMOFF = 0x40045612, 0x40045613
 CAPTURE, MMAP = 1, 1
+BUF_FLAG_ERROR = 0x40
 
 st = dict(fps=0.0, results=0.0, network="", task="", text="", ms=0.0, recording=0,
           gif="")
@@ -102,6 +107,17 @@ def sensor_node(dev):
     m = re.search(r"imx500 (\d+-001a)", ctl(dev, "--info"))
     nodes = glob.glob("/sys/bus/i2c/drivers/imx500/%s" % (m.group(1) if m else "*-001a"))
     return nodes[0] if nodes else ""
+
+
+def tensor_node(dev):
+    """The video device with the tensors of the sensor behind dev."""
+    m = re.search(r"imx500 (\d+)-001a", ctl(dev, "--info"))
+    for path in sorted(glob.glob("/sys/class/video4linux/video*/name")):
+        with open(path) as f:
+            name = f.read()
+        if "imx500-dnn" in name and (not m or " %s-" % m.group(1) in name):
+            return "/dev/" + path.split("/")[-2]
+    return ""
 
 
 def inference_window(node):
@@ -312,55 +328,86 @@ def save_gif():
     print("wrote %s, %d frames" % (record["path"], len(images)), flush=True)
 
 
-def grab(args, info, height):
+class Capture:
+    """Frames of a video node, through mmap."""
+
+    def __init__(self, dev, width, height):
+        self.width, self.height = width, height
+        self.fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+        req = bytearray(struct.pack("IIII4x", 4, CAPTURE, MMAP, 0))
+        fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req)
+        self.maps = []
+        for i in range(struct.unpack_from("I", req)[0]):
+            b = v4l2_buffer(i)
+            fcntl.ioctl(self.fd, VIDIOC_QUERYBUF, b)
+            offset, length = struct.unpack_from("I", b, 64)[0], struct.unpack_from("I", b, 72)[0]
+            self.maps.append(mmap.mmap(self.fd, length, mmap.MAP_SHARED, mmap.PROT_READ,
+                                       offset=offset))
+            fcntl.ioctl(self.fd, VIDIOC_QBUF, b)
+        fcntl.ioctl(self.fd, VIDIOC_STREAMON, struct.pack("i", CAPTURE))
+
+    def dequeue(self):
+        """The frames that wait, oldest first."""
+        frames = []
+        while True:
+            b = v4l2_buffer()
+            try:
+                fcntl.ioctl(self.fd, VIDIOC_DQBUF, b)
+            except BlockingIOError:
+                return frames
+            frames.append(b)
+
+    def array(self, b):
+        return np.frombuffer(self.maps[struct.unpack_from("I", b)[0]], np.uint16,
+                             count=self.width * self.height).reshape(self.height, self.width)
+
+    def release(self, b):
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, b)
+
+    def close(self):
+        fcntl.ioctl(self.fd, VIDIOC_STREAMOFF, struct.pack("i", CAPTURE))
+        os.close(self.fd)
+
+
+def grab(args, info, height, tensors):
     dev = args.device
     node = sensor_node(dev)
     ctl(dev, "--set-ctrl", "bypass_mode=0,override_enable=0")
     ctl(dev, "--set-fmt-video=width=%d,height=%d,pixelformat=RG10" % (W, height))
     ctl(dev, "--set-ctrl", "auto_exposure=0")
 
-    fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
-    req = bytearray(struct.pack("IIII4x", 4, CAPTURE, MMAP, 0))
-    fcntl.ioctl(fd, VIDIOC_REQBUFS, req)
-    maps = []
-    for i in range(struct.unpack_from("I", req)[0]):
-        b = v4l2_buffer(i)
-        fcntl.ioctl(fd, VIDIOC_QUERYBUF, b)
-        offset, length = struct.unpack_from("I", b, 64)[0], struct.unpack_from("I", b, 72)[0]
-        maps.append(mmap.mmap(fd, length, mmap.MAP_SHARED, mmap.PROT_READ, offset=offset))
-        fcntl.ioctl(fd, VIDIOC_QBUF, b)
-    fcntl.ioctl(fd, VIDIOC_STREAMON, struct.pack("i", CAPTURE))
+    cap = Capture(dev, W, height)
+    tcap = Capture(*tensors) if tensors else None
 
     shift, gains, result, shown, count, valid, last_gif = None, [None] * 3, None, time.time(), 0, 0, 0.0
     while not stop.is_set():
-        if not select.select([fd], [], [], 3.0)[0]:
+        if not select.select([cap.fd], [], [], 3.0)[0]:
             print("no frame for 3 s", flush=True)
             continue
-        newest = None
-        while True:  # keep only the newest frame
-            b = v4l2_buffer()
-            try:
-                fcntl.ioctl(fd, VIDIOC_DQBUF, b)
-            except BlockingIOError:
-                break
-            if newest is not None:
-                fcntl.ioctl(fd, VIDIOC_QBUF, newest)
-            newest = b
-        if newest is None:
+        frames = cap.dequeue()
+        if not frames:
             continue
-        a = np.frombuffer(maps[struct.unpack_from("I", newest)[0]], np.uint16,
-                          count=W * height).reshape(height, W)
+        for b in frames[:-1]:  # keep only the newest frame
+            cap.release(b)
+        a = cap.array(frames[-1])
         if shift is None:
             shift = 6 if int(a[:IMAGE_H:61, ::61].max()) > 1023 else 0
-        rows = (a[IMAGE_H:] >> 8).astype(np.uint8)
+        tensor_rows = [] if tcap else [(a[IMAGE_H:] >> 8).astype(np.uint8)]
         # strided reads from the capture buffer are slow, a copy is not
         image = np.array(a[:IMAGE_H])
         del a
-        fcntl.ioctl(fd, VIDIOC_QBUF, newest)
+        cap.release(frames[-1])
         rgb = preview(image, shift, gains)
 
-        row, header = find_header(rows, 1)
-        if header and header["valid"]:
+        for b in tcap.dequeue() if tcap else ():
+            # the VI flags a frame of the tensor node that the sensor cut short
+            if not struct.unpack_from("I", b, 12)[0] & BUF_FLAG_ERROR:
+                tensor_rows.append((tcap.array(b) >> 8).astype(np.uint8))
+            tcap.release(b)
+        for rows in tensor_rows:
+            row, header = find_header(rows, 1)
+            if not header or not header["valid"]:
+                continue
             try:
                 result = result_of(output_tensors(rows, row, header), info, args)
                 st["ms"] = struct.unpack_from("<I", rows[0], 36)[0] / 1000
@@ -391,8 +438,9 @@ def grab(args, info, height):
             shown, count, valid = now, 0, 0
             print("%4.1f fps, %4.1f results/s, network %.1f ms  %s"
                   % (st["fps"], st["results"], st["ms"], text), flush=True)
-    fcntl.ioctl(fd, VIDIOC_STREAMOFF, struct.pack("i", CAPTURE))
-    os.close(fd)
+    if tcap:
+        tcap.close()
+    cap.close()
     ctl(dev, "--set-ctrl", "auto_exposure=1")
 
 
@@ -486,8 +534,15 @@ def main():
     args = p.parse_args()
 
     m = re.search(r"Discrete %dx(\d+)" % W, ctl(args.device, "--list-formats-ext"))
-    if not m or int(m.group(1)) <= IMAGE_H:
-        p.error("%s has no mode with tensor lines" % args.device)
+    if not m:
+        p.error("%s is no IMX500" % args.device)
+    tensors = None
+    if int(m.group(1)) <= IMAGE_H:
+        tdev = tensor_node(args.device)
+        t = re.search(r"Discrete %dx(\d+)" % TENSOR_W, ctl(tdev, "--list-formats-ext")) if tdev else None
+        if not t:
+            p.error("%s has no mode with tensor lines and no tensor node" % args.device)
+        tensors = (tdev, TENSOR_W, int(t.group(1)))
     info = network_file(sensor_node(args.device))
     st["network"], st["task"] = info["name"], info["task"]
     post = info.get("cpu", {}).get("post_processing")
@@ -506,7 +561,8 @@ def main():
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
         print("http://0.0.0.0:%d/" % args.port, flush=True)
-    worker = threading.Thread(target=grab, args=(args, info, int(m.group(1))), daemon=True)
+    worker = threading.Thread(target=grab, args=(args, info, int(m.group(1)), tensors),
+                              daemon=True)
     worker.start()
     while worker.is_alive() and not stop.is_set():
         time.sleep(0.2)

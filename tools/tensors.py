@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 # Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
-"""Read the tensors in raw frames from a mode with tensor lines.
+"""Read the tensors in raw frames from a mode with tensor lines, or in
+raw frames of the tensor node.
 
   tools/tensors.py FILE WIDTH HEIGHT [--frame N] [--input PNG] [--save NPZ]
   tools/tensors.py FILE WIDTH HEIGHT --all
@@ -9,7 +10,8 @@
 Without --frame the newest frame with a valid tensor is read. A network that
 runs longer than one frame marks its tensors valid in some frames only.
 
-The rows after the image hold one byte in the upper 8 bits of each 16-bit
+A frame of the tensor node is 2560 wide and holds tensor rows only. The
+rows after the image hold one byte in the upper 8 bits of each 16-bit
 sample. Row 0 is the KPI line with the run times of the network. The input
 tensor and the output tensors follow, each with a header row. The last row
 holds the PQ settings.
@@ -31,7 +33,8 @@ import numpy as np
 
 HEADER = struct.Struct("<BBHHHB")
 HEADER_SIZE = 12
-IMAGE_HEIGHT = {4032: 3040, 2016: 1520}
+TENSOR_NODE_WIDTH = 2560
+IMAGE_HEIGHT = {4032: 3040, 2016: 1520, TENSOR_NODE_WIDTH: 0}
 
 
 class Table:
@@ -161,7 +164,7 @@ def main():
     p.add_argument("width", type=int)
     p.add_argument("height", type=int)
     p.add_argument("--image-height", type=int,
-                   help="rows of the image, default 3040 or 1520 by width")
+                   help="rows of the image, default 3040, 1520 or 0 by width")
     p.add_argument("--frame", type=int,
                    help="frame in a file that holds several")
     p.add_argument("--all", action="store_true",
@@ -171,8 +174,8 @@ def main():
     args = p.parse_args()
 
     w, h = args.width, args.height
-    image_h = args.image_height or IMAGE_HEIGHT.get(w)
-    if not image_h or image_h >= h:
+    image_h = IMAGE_HEIGHT.get(w) if args.image_height is None else args.image_height
+    if image_h is None or image_h >= h:
         p.error("no tensor lines in a %dx%d frame" % (w, h))
     frames = np.memmap(args.raw, dtype="<u2", mode="r")
     frames = frames[:frames.size // (w * h) * w * h].reshape(-1, h, w)
