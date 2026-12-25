@@ -43,6 +43,35 @@
 #include <linux/version.h>
 #include <linux/workqueue.h>
 
+/* L4T r32 for the Jetson Nano has kernel 4.9. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
+#define IMX500_KERNEL_4_9
+
+#define dev_err_probe(dev, err, ...) \
+	({ dev_err(dev, __VA_ARGS__); (err); })
+
+static inline struct i2c_client *
+i2c_new_client_device(struct i2c_adapter *adap,
+		      const struct i2c_board_info *info)
+{
+	return i2c_new_device(adap, info) ?: ERR_PTR(-ENODEV);
+}
+
+static inline struct i2c_client *
+i2c_new_dummy_device(struct i2c_adapter *adap, u16 addr)
+{
+	return i2c_new_dummy(adap, addr) ?: ERR_PTR(-ENODEV);
+}
+
+#define HWMON_CHANNEL_INFO(stype, ...)		\
+	(&(struct hwmon_channel_info) {		\
+		.type = hwmon_##stype,		\
+		.config = (u32 []) {		\
+			__VA_ARGS__, 0		\
+		}				\
+	})
+#endif
+
 #include <media/tegra_v4l2_camera.h>
 #include <media/v4l2-ctrls.h>
 #include <media/tegracam_core.h>
@@ -363,8 +392,12 @@ struct imx500 {
 static const struct regmap_config sensor_regmap_config = {
 	.reg_bits = 16,
 	.val_bits = 8,
+#ifdef IMX500_KERNEL_4_9
+	.use_single_rw = true,
+#else
 	.use_single_read = true,
 	.use_single_write = true,
+#endif
 };
 
 /*
@@ -444,6 +477,15 @@ static int imx500_bridge_digest_cmd(struct imx500 *priv, u8 cmd,
 	return imx500_bridge_send(priv, buf, sizeof(buf));
 }
 
+/* The I2C adapter of the Jetson Nano takes a message of up to 4096 bytes. */
+static size_t imx500_bridge_max_write(struct imx500 *priv)
+{
+	const struct i2c_adapter_quirks *quirks = priv->bridge->adapter->quirks;
+
+	return quirks && quirks->max_write_len ? quirks->max_write_len :
+						 SIZE_MAX;
+}
+
 /* The RP2040 names a block by its MD5 with 0xff up to the block size. */
 static int imx500_bridge_block_hash(struct imx500 *priv, const u8 *data,
 				    size_t len, u8 *digest)
@@ -474,6 +516,9 @@ static int imx500_bridge_block_hash(struct imx500 *priv, const u8 *data,
  * when it holds a block with this MD5. Any other block goes over I2C, at
  * 31 kB/s on a 400 kHz bus, and the RP2040 saves it to the flash. The flash
  * has room for 1536 blocks, and a saved block replaces a random one.
+ *
+ * Half of the buffer takes one message of 4097 bytes. Returns 1 for a block
+ * that is not in the flash when the adapter cannot send that message.
  */
 static int imx500_bridge_load_block(struct imx500 *priv, u8 *buf,
 				    const u8 *data, size_t len, u8 *digest)
@@ -490,6 +535,8 @@ static int imx500_bridge_load_block(struct imx500 *priv, u8 *buf,
 		err = imx500_bridge_info(priv, info);
 	if (err || !memcmp(info + RP2040_INFO_MD5, digest, MD5_DIGEST_SIZE))
 		return err;
+	if (imx500_bridge_max_write(priv) < RP2040_EMIT_MAX + 1)
+		return 1;
 
 	buf[0] = RP2040_BUFFER_LOW;
 	memcpy(buf + 1, data, n);
@@ -562,6 +609,9 @@ static int imx500_bridge_send_manifest(struct imx500 *priv, u8 *buf,
 	return info[0] ? 1 : 0;
 }
 
+static int imx500_bridge_emit(struct imx500 *priv, u8 *buf, const u8 *data,
+			      size_t len);
+
 static int imx500_bridge_emit_cached(struct imx500 *priv, u8 *buf,
 				     const u8 *data, size_t len)
 {
@@ -582,6 +632,13 @@ static int imx500_bridge_emit_cached(struct imx500 *priv, u8 *buf,
 			return -EINTR;
 
 		err = imx500_bridge_load_block(priv, buf, data, n, digest);
+		if (err > 0) {
+			priv->i2c_blocks++;
+			err = imx500_bridge_emit(priv, buf, data, n);
+			data += n;
+			len -= n;
+			continue;
+		}
 		if (!err)
 			err = imx500_bridge_cmd(priv, RP2040_CMD_SEND_BUFFER,
 						0, n);
@@ -599,13 +656,15 @@ static int imx500_bridge_emit_cached(struct imx500 *priv, u8 *buf,
 static int imx500_bridge_emit(struct imx500 *priv, u8 *buf, const u8 *data,
 			      size_t len)
 {
+	size_t max = min_t(size_t, RP2040_EMIT_MAX,
+			   imx500_bridge_max_write(priv) - 2);
 	int err = 0;
 
 	buf[0] = RP2040_DIRECT_CMD;
 	buf[1] = RP2040_DIRECT_EMIT;
 
 	while (len && !err) {
-		size_t n = min_t(size_t, len, RP2040_EMIT_MAX);
+		size_t n = min(len, max);
 
 		if (priv->removing || fatal_signal_pending(current))
 			return -EINTR;
@@ -1324,14 +1383,14 @@ static int imx500_fw_transfer(struct imx500 *priv, const u8 *fw, size_t len,
 static int imx500_load_firmware(struct imx500 *priv)
 {
 	struct camera_common_data *s_data = priv->s_data;
-	const struct firmware *loader = NULL, *main = NULL;
+	const struct firmware *loader = NULL, *fw = NULL;
 	struct device *dev = s_data->dev;
 	u8 ver[4];
 	int err;
 
 	err = request_firmware(&loader, IMX500_FW_LOADER_NAME, dev);
 	if (!err)
-		err = request_firmware(&main, IMX500_FW_MAIN_NAME, dev);
+		err = request_firmware(&fw, IMX500_FW_MAIN_NAME, dev);
 	if (err) {
 		dev_err(dev, "the modes with tensor lines need %s and %s\n",
 			IMX500_FW_LOADER_NAME, IMX500_FW_MAIN_NAME);
@@ -1345,7 +1404,7 @@ static int imx500_load_firmware(struct imx500 *priv)
 		err = imx500_fw_transfer(priv, loader->data, loader->size,
 					 IMX500_FW_LOADER, false);
 	if (!err)
-		err = imx500_fw_transfer(priv, main->data, main->size,
+		err = imx500_fw_transfer(priv, fw->data, fw->size,
 					 IMX500_FW_MAIN, false);
 	if (!err)
 		err = regmap_bulk_read(s_data->regmap,
@@ -1364,7 +1423,7 @@ static int imx500_load_firmware(struct imx500 *priv)
 	priv->fw_loaded = true;
 	priv->nw_loaded = false;
 out:
-	release_firmware(main);
+	release_firmware(fw);
 	release_firmware(loader);
 
 	return err;
@@ -2415,6 +2474,12 @@ static int imx500_probe(struct i2c_client *client)
 		schedule_work(&priv->load_work);
 	}
 
+#ifdef IMX500_KERNEL_4_9
+	err = sysfs_create_groups(&dev->kobj, imx500_groups);
+	if (err)
+		dev_warn(dev, "no sysfs attributes (%d)\n", err);
+#endif
+
 	return 0;
 
 err_unregister:
@@ -2433,8 +2498,13 @@ static void imx500_remove(struct i2c_client *client)
 	struct imx500 *priv = s_data->priv;
 
 	priv->removing = true;
+#ifdef IMX500_KERNEL_4_9
+	sysfs_remove_groups(&client->dev.kobj, imx500_groups);
+#endif
 	cancel_work_sync(&priv->load_work);
-	i2c_unregister_device(priv->tensors);
+	/* kernel 4.9 takes no NULL here */
+	if (priv->tensors)
+		i2c_unregister_device(priv->tensors);
 	crypto_free_shash(priv->md5);
 	priv->fw_loaded = false;
 	priv->tensors_on = false;
@@ -2460,13 +2530,34 @@ static int imx500_remove_int(struct i2c_client *client)
 }
 #endif
 
+#ifdef IMX500_KERNEL_4_9
+static int imx500_probe_id(struct i2c_client *client,
+			   const struct i2c_device_id *id)
+{
+	return imx500_probe(client);
+}
+
+static int imx500_tensors_probe(struct i2c_client *client);
+
+static int imx500_tensors_probe_id(struct i2c_client *client,
+				   const struct i2c_device_id *id)
+{
+	return imx500_tensors_probe(client);
+}
+#endif
+
 static struct i2c_driver imx500_i2c_driver = {
 	.driver = {
 		.name = "imx500",
 		.of_match_table = imx500_of_match,
+#ifndef IMX500_KERNEL_4_9
 		.dev_groups = imx500_groups,
+#endif
 	},
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+#ifdef IMX500_KERNEL_4_9
+	.probe = imx500_probe_id,
+	.remove = imx500_remove_int,
+#elif LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
 	.probe_new = imx500_probe,
 	.remove = imx500_remove_int,
 #else
@@ -2537,7 +2628,10 @@ static struct i2c_driver imx500_tensors_i2c_driver = {
 	.driver = {
 		.name = "imx500-dnn",
 	},
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+#ifdef IMX500_KERNEL_4_9
+	.probe = imx500_tensors_probe_id,
+	.remove = imx500_tensors_remove_int,
+#elif LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
 	.probe_new = imx500_tensors_probe,
 	.remove = imx500_tensors_remove_int,
 #else
