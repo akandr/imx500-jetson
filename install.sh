@@ -5,13 +5,16 @@
 # Installer for the IMX500 driver on a Jetson Orin Nano/NX devkit with
 # JetPack 6 or 7. Run on the board, then reboot.
 #
-#   sudo ./install.sh [--cam1 | --dual] [--tensors] [--dkms] [--fast-i2c]
+#   sudo ./install.sh [--cam1 | --dual] [--tensors | --tensor-node] [--dkms]
+#                     [--fast-i2c]
 #   sudo ./install.sh --uninstall
 #
 # The camera is expected in CAM0, or in CAM1 with --cam1. --dual is for a
 # camera in each connector and was not run on hardware. With --tensors
 # every frame carries the output of the network in the sensor in rows
-# after the image. This needs the firmware files, see the README. With
+# after the image. With --tensor-node the output arrives on a second
+# video node and the image modes keep their size. Both need the firmware
+# files, see the README. With
 # --dkms the module is built by DKMS and built again for a new kernel.
 # --fast-i2c sets the I2C bus of the camera connectors to 1 MHz.
 #
@@ -32,7 +35,8 @@ FAST_I2C=""
 for arg in "$@"; do
 	case "$arg" in
 	--uninstall)	UNINSTALL=1 ;;
-	--tensors)	TENSORS=1 ;;
+	--tensors)	TENSORS=rows ;;
+	--tensor-node)	TENSORS=node ;;
 	--cam1)		CAM=cam1- ;;
 	--dual)		CAM=dual- ;;
 	--dkms)		DKMS=1 ;;
@@ -80,6 +84,10 @@ case "$compat" in
 		DTS=dt/orin/tegra234-p3767-imx500-${CAM}overlay.dts
 		DTS_TENSORS=dt/orin/tegra234-p3767-imx500-tensors-overlay.dts
 		[ "$CAM" != dual- ] || DTS_TENSORS=dt/orin/tegra234-p3767-imx500-dual-tensors-overlay.dts
+		if [ "$TENSORS" = node ]; then
+			[ "$CAM" != dual- ] || { echo "ERROR: --tensor-node is for one camera" >&2; exit 2; }
+			DTS_TENSORS=dt/orin/tegra234-p3767-imx500-${CAM}tensor-node-overlay.dts
+		fi
 		# Without an FDT line the board boots the tree it was flashed
 		# with. Flashing leaves a copy in /boot/dtb. Boards set up another
 		# way fall back to the running tree.
@@ -284,8 +292,8 @@ fi
 
 echo
 height=1520
+[ "$TENSORS" != rows ] || height=1776
 if [ -n "$TENSORS" ]; then
-	height=1776
 	for f in imx500_loader.fpk imx500_firmware.fpk imx500_network.rpk; do
 		[ -e "/lib/firmware/$f" ] ||
 			echo "WARNING: /lib/firmware/$f is missing, see the README"
