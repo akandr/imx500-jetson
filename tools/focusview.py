@@ -18,6 +18,7 @@ import io
 import json
 import mmap
 import os
+import re
 import select
 import signal
 import struct
@@ -25,7 +26,8 @@ import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
@@ -59,6 +61,12 @@ LUT = (np.clip(np.arange(1024) / 1023.0, 0, 1) ** (1 / 2.2) * 255).astype(np.uin
 yy, xx = np.indices((CH - 2, CW - 2))
 NOT_GREEN = (yy + xx) % 2 == 0  # red and blue sites of an RGGB crop
 
+
+
+
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    """In http.server from Python 3.7. L4T r32 has Python 3.6."""
+    daemon_threads = True
 
 def ctl(*args):
     subprocess.run(["v4l2-ctl", "-d", DEV, *args],
@@ -150,7 +158,14 @@ def crop_and_focus(a, shift):
 
 def grab():
     ctl("--set-ctrl", "bypass_mode=0,override_enable=0")
-    ctl("--set-fmt-video=width=%d,height=%d,pixelformat=RG10" % (W, H))
+    # the frame of a tensor overlay has rows after the image
+    out = subprocess.run(["v4l2-ctl", "-d", DEV, "--list-formats-ext"],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         universal_newlines=True).stdout
+    m = re.search(r"Discrete %dx(\d+)" % W, out)
+    fh = int(m.group(1)) if m else H
+    ctl("--set-fmt-video=width=%d,height=%d,pixelformat=RG10" % (W, fh))
+    ctl("--set-ctrl", "auto_exposure=0")
     ctl("--set-ctrl", "exposure=%d,gain=%d" % (st["exp"], st["gain"]))
 
     fd = os.open(DEV, os.O_RDWR | os.O_NONBLOCK)
@@ -185,7 +200,7 @@ def grab():
             continue
         t0 = time.time()
         a = np.frombuffer(maps[struct.unpack_from("I", newest)[0]], np.uint16,
-                          count=W * H).reshape(H, W)
+                          count=W * fh).reshape(fh, W)[:H]
         if shift is None:
             shift = 6 if int(a[::61, ::61].max()) > 1023 else 0
         crop_and_focus(a, shift)

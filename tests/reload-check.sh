@@ -65,12 +65,7 @@ check_node() {
 	done
 	def=$(field "$dev" frame_rate default)
 	v4l2-ctl -d "$dev" --set-ctrl=override_enable=1
-	got=$(timeout 20 v4l2-ctl -d "$dev" --stream-mmap --stream-count=25 --verbose 2>&1 |
-		python3 -c '
-import re, statistics, sys
-ts = [float(x) for x in re.findall(r"ts:\s*([0-9.]+)", sys.stdin.read())]
-if len(ts) > 2:
-    print("%.3f" % (1 / statistics.median(b - a for a, b in zip(ts, ts[1:]))))')
+	got=$(timeout 60 python3 "$(dirname "$0")/framerate.py" "$dev" 25 2>/dev/null | cut -d" " -f1)
 	v4l2-ctl -d "$dev" --set-ctrl=override_enable=0
 	if [ -z "$got" ]; then
 		fail "$name: no frames"

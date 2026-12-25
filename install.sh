@@ -3,7 +3,8 @@
 # Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
 #
 # Installer for the IMX500 driver on a Jetson Orin Nano/NX devkit with
-# JetPack 6 or 7. Run on the board, then reboot.
+# JetPack 6 or 7, or on a Jetson Nano 2GB devkit with L4T r32. Run on the
+# board, then reboot.
 #
 #   sudo ./install.sh [--cam1 | --dual] [--tensors | --tensor-node] [--dkms]
 #                     [--slow-i2c]
@@ -18,6 +19,9 @@
 # --dkms the module is built by DKMS and built again for a new kernel.
 # The I2C bus of the camera connectors is set to 1 MHz. --slow-i2c keeps
 # the speed of the board.
+#
+# The Nano has one camera connector and takes --tensors, --dkms and
+# --slow-i2c.
 #
 # Builds the module, merges the overlay onto a copy of the booted device
 # tree and points the default extlinux entry at that copy. The stock tree
@@ -53,6 +57,7 @@ compat=$(tr -d '\0' < /proc/device-tree/compatible 2>/dev/null || true)
 echo "board: $model"
 
 EXT=/boot/extlinux/extlinux.conf
+EXT_BACKUP=$EXT.before-imx500
 OV=/boot/kernel-imx500-merged.dtb
 PRISTINE=/boot/kernel-imx500-base.dtb
 BASE_SRC=/boot/kernel-imx500-base.src
@@ -84,6 +89,8 @@ case "$compat" in
 	*p3767*)
 		BOARD=orin
 		DTS=dt/orin/tegra234-p3767-imx500-${CAM}overlay.dts
+		# parent of the mux that leads to both camera connectors
+		I2C_BUS=cam_i2c
 		DTS_TENSORS=dt/orin/tegra234-p3767-imx500-tensors-overlay.dts
 		[ "$CAM" != dual- ] || DTS_TENSORS=dt/orin/tegra234-p3767-imx500-dual-tensors-overlay.dts
 		if [ "$TENSORS" = node ]; then
@@ -103,6 +110,25 @@ case "$compat" in
 		fi
 		grep -qE "^# R(36|39) " /etc/nv_tegra_release || { echo "ERROR: JetPack 6 or 7 (L4T r36 or r39) expected" >&2; exit 1; }
 		;;
+	*p3448-0003*)
+		BOARD=nano
+		[ -z "$CAM" ] || { echo "ERROR: the Nano 2GB has one camera connector" >&2; exit 2; }
+		[ "$TENSORS" != node ] || { echo "ERROR: the VI of the Nano does not capture virtual channel 1, use --tensors" >&2; exit 2; }
+		DTS=dt/nano/tegra210-p3448-imx500-overlay.dts
+		DTS_TENSORS=dt/nano/tegra210-p3448-imx500-tensors-overlay.dts
+		I2C_BUS=i2c7
+		# The FDT line may name a tree with the overlay of another
+		# camera. The copy left by flashing is the stock tree.
+		flashed=(/boot/dtb/kernel_*.dtb)
+		if [ ${#flashed[@]} -eq 1 ] && [ -e "${flashed[0]}" ]; then
+			BASE=${flashed[0]}
+		elif [ -n "$BOOT_DTB" ]; then
+			BASE=$BOOT_DTB
+		else
+			BASE=/sys/firmware/fdt
+		fi
+		grep -q "^# R32 " /etc/nv_tegra_release || { echo "ERROR: L4T r32 expected on the Nano" >&2; exit 1; }
+		;;
 	*)
 		echo "ERROR: unsupported board (compatible: $compat)" >&2; exit 1 ;;
 esac
@@ -120,11 +146,13 @@ dkms_remove() {
 
 if [ -n "$UNINSTALL" ]; then
 	echo "== uninstall =="
-	if [ -e "$EXT.orig" ]; then
-		cp "$EXT.orig" "$EXT"
+	# Installs before the Nano port named the backup extlinux.conf.orig.
+	[ -e "$EXT_BACKUP" ] || EXT_BACKUP=$EXT.orig
+	if [ -e "$EXT_BACKUP" ]; then
+		cp "$EXT_BACKUP" "$EXT"
 		echo "restored $EXT from the backup taken at install"
 	else
-		echo "no $EXT.orig backup: leaving $EXT alone"
+		echo "no $EXT_BACKUP backup: leaving $EXT alone"
 		echo "  check its FDT line by hand if it names $OV"
 	fi
 	dkms_remove
@@ -153,9 +181,10 @@ command -v fdtoverlay >/dev/null || { echo "ERROR: fdtoverlay missing (device-tr
 if [ ! -e "/lib/modules/$KVER/build" ] && ! ls -d /usr/src/linux-headers-"$KVER"-ubuntu*_aarch64 >/dev/null 2>&1; then
 	apt_install nvidia-l4t-kernel-headers
 fi
-# tegracam headers: nvidia-public on JetPack 7, nvidia-oot on JetPack 6
+# tegracam headers: nvidia-public on JetPack 7, nvidia-oot on JetPack 6,
+# the kernel header package on L4T r32
 oot_headers() { [ -d /usr/src/nvidia/nvidia-public ] || [ -d /usr/src/nvidia/nvidia-oot ]; }
-if ! oot_headers; then
+if [ "$BOARD" = orin ] && ! oot_headers; then
 	apt_install nvidia-l4t-kernel-oot-headers
 	oot_headers || { echo "ERROR: no tegracam headers under /usr/src/nvidia (nvidia-l4t-kernel-oot-headers)" >&2; exit 1; }
 fi
@@ -204,9 +233,8 @@ if [ -n "$TENSORS" ]; then
 else
 	fdtoverlay -i "$BASE" -o "$OV" "$DTBO"
 fi
-# cam_i2c is the parent of the mux that leads to both camera connectors
 [ -z "$FAST_I2C" ] ||
-	fdtput -t i "$OV" "$(fdtget -t s "$OV" /__symbols__ cam_i2c)" clock-frequency 1000000
+	fdtput -t i "$OV" "$(fdtget -t s "$OV" /__symbols__ "$I2C_BUS")" clock-frequency 1000000
 
 echo "== install kernel module =="
 dkms_remove
@@ -234,7 +262,7 @@ named=$(awk -v want="$LABEL" -v ov="$OV" "$entry_awk"'
 			if (p == ov) { print 1; exit }
 		}
 	}' "$EXT")
-[ -n "$named" ] || cp "$EXT" "$EXT.orig"
+[ -n "$named" ] || cp "$EXT" "$EXT_BACKUP"
 # Leave exactly one FDT line in the default entry.
 awk -v ov="$OV" -v want="$LABEL" "$entry_awk"'
 	function flush(   k) {
@@ -295,6 +323,7 @@ fi
 echo
 height=1520
 [ "$TENSORS" != rows ] || height=1776
+[ "$TENSORS" != rows ] || [ "$BOARD" != nano ] || height=2304
 if [ -n "$TENSORS" ]; then
 	for f in imx500_loader.fpk imx500_firmware.fpk imx500_network.rpk; do
 		[ -e "/lib/firmware/$f" ] ||

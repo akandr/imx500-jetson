@@ -41,7 +41,8 @@ import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
@@ -49,7 +50,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import postprocess as pp  # noqa: E402
-from tensors import find_header, output_tensors  # noqa: E402
+from tensors import find_header, output_tensors, row_bytes  # noqa: E402
 
 W, IMAGE_H = 2016, 1520
 TENSOR_W = 2560
@@ -83,9 +84,15 @@ cond = threading.Condition()
 stop = threading.Event()
 
 
+
+
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    """In http.server from Python 3.7. L4T r32 has Python 3.6."""
+    daemon_threads = True
+
 def ctl(dev, *args):
-    return subprocess.run(["v4l2-ctl", "-d", dev, *args], capture_output=True,
-                          text=True).stdout
+    return subprocess.run(["v4l2-ctl", "-d", dev, *args], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, universal_newlines=True).stdout
 
 
 def cpio_entries(data):
@@ -179,10 +186,25 @@ def load_font(size):
 FONT = load_font(20)
 
 
+def text_size(draw, text, font):
+    """Pillow 5 of L4T r32 has no textbbox."""
+    if hasattr(draw, "textbbox"):
+        box = draw.textbbox((0, 0), text, font=font)
+        return box[2] - box[0], box[3] - box[1] + 6
+    w, h = draw.textsize(text, font=font)
+    return w, h + 6
+
+
+def outline(draw, box, colour, width):
+    """Pillow 5 of L4T r32 draws a rectangle one pixel wide."""
+    x0, y0, x1, y1 = box
+    for i in range(width):
+        draw.rectangle((x0 + i, y0 + i, x1 - i, y1 - i), outline=colour)
+
+
 def tag(draw, x, y, text, colour, font):
     """A label above x, y, or below it at the top edge."""
-    box = draw.textbbox((0, 0), text, font=font)
-    tw, th = box[2] - box[0], box[3] - box[1] + 6
+    tw, th = text_size(draw, text, font)
     x, y = max(x, 0), max(y, 0)
     ty = y - th if y >= th else y
     draw.rectangle((x, ty, x + tw + 8, ty + th), fill=colour)
@@ -201,7 +223,7 @@ def draw(im, result, place, font=None, width=3):
         for label, score, k, (y0, x0, y1, x1) in result[1]:
             colour = COLOURS[k % len(COLOURS)]
             (x0, y0), (x1, y1) = place(x0, y0), place(x1, y1)
-            d.rectangle((x0, y0, x1, y1), outline=colour, width=width)
+            outline(d, (x0, y0, x1, y1), colour, width)
             text = "%s %.0f%%" % (label, 100 * score)
             tag(d, x0, y0, text, colour, font)
             lines.append(text)
@@ -209,8 +231,7 @@ def draw(im, result, place, font=None, width=3):
         y = 8
         for label, score in result[1]:
             text = "%s %.2f" % (re.sub(r"^\d+:", "", label).split(",")[0], score)
-            box = d.textbbox((0, 0), text, font=font)
-            tw, th = box[2] - box[0], box[3] - box[1] + 6
+            tw, th = text_size(d, text, font)
             d.rectangle((8, y, 16 + tw, y + th), fill="#000000")
             d.text((12, y + 1), text, fill="#ffcc00", font=font)
             y += th + 2
@@ -233,8 +254,8 @@ def draw(im, result, place, font=None, width=3):
                 cx = sum(x for x, _ in face) / len(face)
                 cy = sum(y for _, y in face) / len(face)
                 r = max(((x - cx) ** 2 + (y - cy) ** 2) ** 0.5 for x, y in face)
-                d.rectangle((cx - 1.3 * r, cy - 1.5 * r, cx + 1.3 * r, cy + 1.7 * r),
-                            outline=COLOURS[2], width=width)
+                outline(d, (cx - 1.3 * r, cy - 1.5 * r, cx + 1.3 * r, cy + 1.7 * r),
+                        COLOURS[2], width)
                 tag(d, cx - 1.3 * r, cy - 1.5 * r, "face", COLOURS[2], font)
         if result[1]:
             lines.append("%d pose%s" % (len(result[1]), "" if len(result[1]) == 1 else "s"))
@@ -278,7 +299,7 @@ def annotate(rgb, result, window=(0, 0, ARRAY_W, ARRAY_H)):
     im = Image.fromarray(rgb)
     place = placer(window)
     if window != (0, 0, ARRAY_W, ARRAY_H):
-        ImageDraw.Draw(im).rectangle(place(0, 0) + place(1, 1), outline="#ffffff", width=1)
+        ImageDraw.Draw(im).rectangle(place(0, 0) + place(1, 1), outline="#ffffff")
     text = draw(im, result, place)
     return im, text
 
@@ -392,7 +413,7 @@ def grab(args, info, height, tensors):
         a = cap.array(frames[-1])
         if shift is None:
             shift = 6 if int(a[:IMAGE_H:61, ::61].max()) > 1023 else 0
-        tensor_rows = [] if tcap else [(a[IMAGE_H:] >> 8).astype(np.uint8)]
+        tensor_rows = [] if tcap else [row_bytes(a[IMAGE_H:])]
         # strided reads from the capture buffer are slow, a copy is not
         image = np.array(a[:IMAGE_H])
         del a
@@ -402,7 +423,7 @@ def grab(args, info, height, tensors):
         for b in tcap.dequeue() if tcap else ():
             # the VI flags a frame of the tensor node that the sensor cut short
             if not struct.unpack_from("I", b, 12)[0] & BUF_FLAG_ERROR:
-                tensor_rows.append((tcap.array(b) >> 8).astype(np.uint8))
+                tensor_rows.append(row_bytes(tcap.array(b)))
             tcap.release(b)
         for rows in tensor_rows:
             row, header = find_header(rows, 1)

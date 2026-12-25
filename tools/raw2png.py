@@ -33,7 +33,9 @@ frames = np.memmap(args.raw, dtype="<u2", mode="r")
 frames = frames[:frames.size // (w * h) * w * h].reshape(-1, h, w)
 if not len(frames):
     p.error(f"{args.raw}: shorter than one {w}x{h} frame")
-a = (frames[args.frame] >> 6).astype(np.float32) - 64
+a = frames[args.frame]
+# the VI of the Orin puts the 10 bits at the top of the word
+a = (a >> (6 if a.max() > 1023 else 0)).astype(np.float32) - 64
 
 cell = {c: [] for c in "rgb"}
 for colour, (y, x) in zip(args.order, ((0, 0), (0, 1), (1, 0), (1, 1))):

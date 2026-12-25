@@ -34,7 +34,8 @@ import numpy as np
 HEADER = struct.Struct("<BBHHHB")
 HEADER_SIZE = 12
 TENSOR_NODE_WIDTH = 2560
-IMAGE_HEIGHT = {4032: 3040, 2016: 1520, TENSOR_NODE_WIDTH: 0}
+IMAGE_HEIGHT = {4032: 3040, 2016: 1520, 3840: 2160, 1920: 1080,
+                TENSOR_NODE_WIDTH: 0}
 
 
 class Table:
@@ -101,6 +102,14 @@ def network(rows, row, header):
     raise ValueError("no parameters for network %d" % header["network"])
 
 
+
+def row_bytes(rows):
+    """The bytes of tensor rows. A RAW10 sample holds one byte in its upper
+    8 bits. The VI of the Orin puts the 10 bits at the top of the word, the
+    VI of the Nano at the bottom."""
+    return (rows >> (8 if int(rows.max()) > 1023 else 2)).astype(np.uint8)
+
+
 def find_header(rows, kind, start=1):
     for i in range(start, len(rows)):
         valid, count, line_len, ap_size, net_id, tensor_type = HEADER.unpack_from(rows[i])
@@ -164,7 +173,7 @@ def main():
     p.add_argument("width", type=int)
     p.add_argument("height", type=int)
     p.add_argument("--image-height", type=int,
-                   help="rows of the image, default 3040, 1520 or 0 by width")
+                   help="rows of the image, default by width")
     p.add_argument("--frame", type=int,
                    help="frame in a file that holds several")
     p.add_argument("--all", action="store_true",
@@ -183,7 +192,7 @@ def main():
         p.error(f"{args.raw}: shorter than one {w}x{h} frame")
 
     def tensor_rows(k):
-        return (frames[k, image_h:] >> 8).astype(np.uint8)
+        return row_bytes(frames[k, image_h:])
 
     if args.all:
         for k in range(len(frames)):

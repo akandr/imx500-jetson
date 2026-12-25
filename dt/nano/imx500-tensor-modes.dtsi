@@ -1,0 +1,30 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ *
+ * Frames of the Sony IMX500 with tensor rows on the Jetson Nano. The VI of
+ * the Tegra X1 takes more rows after the image than the VI of the Orin,
+ * and takes them in the 16:9 modes. 336 rows in mode2 gave VI errors.
+ *
+ * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+ */
+mode0 {
+	active_h = "3616";
+	max_framerate = "10000000";
+};
+
+mode1 {
+	active_h = "2304";
+	max_framerate = "30000000";
+};
+
+mode2 {
+	active_h = "2416";
+	max_framerate = "12000000";
+	default_framerate = "12000000";
+};
+
+mode3 {
+	active_h = "1896";
+	max_framerate = "36000000";
+	default_framerate = "36000000";
+};

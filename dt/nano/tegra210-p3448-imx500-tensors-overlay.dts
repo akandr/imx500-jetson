@@ -1,0 +1,20 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ *
+ * Tensor rows for the Sony IMX500 on the Jetson Nano, merged after
+ * tegra210-p3448-imx500-overlay.dts.
+ *
+ * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+ */
+
+/ {
+	fragment@0 {
+		target-path = "/host1x/i2c@546c0000/imx500_a@1a";
+		__overlay__ {
+			/include/ "imx500-tensor-modes.dtsi"
+		};
+	};
+};

@@ -40,7 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import postprocess as pp  # noqa: E402
 from detectview import (IMAGE_H, PH, PW, W, ctl, inference_window,  # noqa: E402
                         network_file, placer, preview, sensor_node)
-from tensors import find_header, output_tensors  # noqa: E402
+from tensors import find_header, output_tensors, row_bytes  # noqa: E402
 
 RATE = 30
 DEFAULT = "videoconvert ! objectdetectionoverlay ! videoconvert ! autovideosink"
@@ -90,7 +90,7 @@ def main():
         if state["shift"] is None:
             # the Tegra VI of JetPack 7 puts the 10 bits at the top of the word
             state["shift"] = 6 if int(a[:IMAGE_H:61, ::61].max()) > 1023 else 0
-        rows = (a[IMAGE_H:] >> 8).astype(np.uint8)
+        rows = row_bytes(a[IMAGE_H:])
         row, header = find_header(rows, 1)
         if header and header["valid"]:
             try:

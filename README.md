@@ -25,12 +25,16 @@ and skeletons are the output of the network in the sensor, drawn by
 ## Status
 
 Tested on a Jetson Orin Nano 8 GB devkit (P3767 + P3768) with one camera,
-in CAM0 and in CAM1. Other Jetson boards are not supported yet.
+in CAM0 and in CAM1, and on a Jetson Nano 2GB devkit (P3448-0003 +
+P3542). Other Jetson boards are not supported yet.
 
-| JetPack | L4T | Kernel | Raw V4L2 | Argus | Neural network |
-|---|---|---|---|---|---|
-| 6.2.2 | r36.5.0 | 5.15.185 | yes | yes | yes |
-| 7.2 | r39.2.1 | 6.8.12 | yes | yes | yes |
+| Board | JetPack | L4T | Kernel | Raw V4L2 | Argus | Neural network |
+|---|---|---|---|---|---|---|
+| Nano 2GB | 4.6.6 | r32.7.6 | 4.9.337 | yes | yes | yes |
+| Orin Nano | 6.2.2 | r36.5.0 | 5.15.185 | yes | yes | yes |
+| Orin Nano | 7.2 | r39.2.1 | 6.8.12 | yes | yes | yes |
+
+The section [Jetson Nano](#jetson-nano) lists what differs on that board.
 
 | Mode | Size | Default frame rate | Highest frame rate |
 |---|---|---|---|
@@ -48,7 +52,7 @@ Part of a 4032x3040 frame converted with `tools/raw2png.py`.
 ## Install
 
 Connect the camera to CAM0 or CAM1 with a 22-pin, 0.5 mm pitch camera
-ribbon. On the board:
+ribbon. The Nano takes the 22 to 15 pin ribbon. On the board:
 
 ```
 git clone https://github.com/akandr/imx500-jetson
@@ -65,7 +69,7 @@ combined, except `--cam1` with `--dual`.
 The installer builds the module, merges the device-tree overlay onto a
 copy of the tree the board boots, and points the default entry of
 `/boot/extlinux/extlinux.conf` at that copy. The previous `extlinux.conf`
-is kept as `extlinux.conf.orig`.
+is kept as `extlinux.conf.before-imx500`.
 
 To remove the driver:
 
@@ -86,6 +90,7 @@ v4l2-ctl -d /dev/video0 \
 ```
 
 Samples are little-endian 16-bit words with the 10 data bits at the top.
+On the Nano the 10 bits are at the bottom. The tools read both.
 The Bayer order is RGGB. `tools/raw2png.py` converts a frame to a PNG
 preview at half resolution, with a grey-world white balance and no colour
 matrix:
@@ -537,6 +542,37 @@ the Bayer order, so `pixel_phase` of both modes has to follow:
 
 The driver does not probe when the two disagree. Run the installer again
 after editing the overlay.
+
+## Jetson Nano
+
+The installer takes `--tensors`, `--dkms` and `--slow-i2c` on the Nano.
+The board has one camera connector.
+
+With `--tensors` every mode carries tensor rows:
+
+| Mode | Frame | Image | Tensor rows | Frame rate |
+|---|---|---|---|---|
+| 0 | 4032x3616 | 4032x3040 | 576 | 6 to 10 fps |
+| 1 | 2016x2304 | 2016x1520 | 784 | 6 to 30 fps |
+| 2 | 3840x2416 | 3840x2160 | 256 | 6 to 12 fps |
+| 3 | 1920x1896 | 1920x1080 | 816 | 6 to 36 fps |
+
+Modes 0, 1 and 3 have room for the input tensor of the eight tested
+networks, mode 2 for some of them. Mode 2 gave VI errors with 336 rows.
+DeepLabV3+, HigherHRNet, YOLOv8n and PoseNet streamed 300 to 1080 frames
+in each mode with no frame missing and no VI error.
+
+- The tensor node is not available. With an overlay for it the second
+  video node delivered frames without tensor lines, and the image node
+  lost frames.
+- The lowest frame rate is 6 fps and the longest exposure 166 ms. The VI
+  of the Tegra X1 drops a frame that takes more than 200 ms. Frames
+  arrived at 5 fps and none at 4.8 fps.
+- The I2C adapter takes messages of up to 4096 bytes, one byte short of
+  half a block for the flash of the RP2040. A block that is not in the
+  flash goes to the sensor directly and is not saved. PoseNet (1661 kB)
+  loaded in 16.1 s with 140 blocks over I2C at 1 MHz.
+- `tools/detectview.py` shows 8 frames per second.
 
 ## Test
 

@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
 #
-# Build the driver against the kernel headers of one JetPack line, without
-# a Jetson.
+# Build the driver against the kernel headers of one L4T line, without a
+# Jetson.
 #
-#   .github/scripts/build-l4t.sh <jetpack6|jetpack7> [workdir]
+#   .github/scripts/build-l4t.sh <l4t32|jetpack6|jetpack7> [workdir]
 #
 # The headers come as .deb files from NVIDIA's apt repository. The newest
 # version in the line is used.
@@ -20,12 +20,15 @@ set -uo pipefail
 LINE=${1:-}
 WORK=${2:-$PWD/.l4t-build}
 
+PKGS="nvidia-l4t-kernel-headers nvidia-l4t-kernel-oot-headers"
 case $LINE in
+# L4T r32 for the Jetson Nano keeps the tegracam headers in the kernel
+# header package.
+l4t32)		SOC=t210; DIST=r32.7; PKGS="nvidia-l4t-kernel-headers" ;;
 jetpack6)	SOC=t234; DIST=r36.5 ;;
 jetpack7)	SOC=som;  DIST=r39.2 ;;
-*)		echo "usage: $0 <jetpack6|jetpack7> [workdir]" >&2; exit 2 ;;
+*)		echo "usage: $0 <l4t32|jetpack6|jetpack7> [workdir]" >&2; exit 2 ;;
 esac
-PKGS="nvidia-l4t-kernel-headers nvidia-l4t-kernel-oot-headers"
 
 [ "$(uname -m)" = aarch64 ] || { echo "ERROR: an aarch64 host is required" >&2; exit 2; }
 for t in curl dpkg-deb dpkg make gcc modinfo; do
@@ -89,9 +92,10 @@ KVER=$(basename "$HDRS"); KVER=${KVER#linux-headers-}; KVER=${KVER%-ubuntu*}
 # The link holds an absolute path, so it is read against the sysroot.
 KDIR=$SYS$(readlink "$SYS/lib/modules/$KVER/build" 2>/dev/null)
 [ -f "$KDIR/Makefile" ] || { echo "ERROR: no kernel build tree for $KVER" >&2; exit 1; }
-# tegracam headers: nvidia-public on JetPack 7, nvidia-oot on JetPack 6
+# tegracam headers: nvidia-public on JetPack 7, nvidia-oot on JetPack 6,
+# the kernel header package on L4T r32
 NVSRC=""
-for d in "$SYS"/usr/src/nvidia/nvidia-public "$SYS"/usr/src/nvidia/nvidia-oot; do
+for d in "$SYS"/usr/src/nvidia/nvidia-public "$SYS"/usr/src/nvidia/nvidia-oot "$HDRS"/nvidia; do
 	[ -f "$d/include/media/tegracam_core.h" ] && { NVSRC=$d; break; }
 done
 [ -n "$NVSRC" ] || { echo "ERROR: no tegracam headers in the packages" >&2; exit 1; }

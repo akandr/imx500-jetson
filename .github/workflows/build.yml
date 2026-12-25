@@ -27,6 +27,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - line: l4t32
+            name: L4T r32.7 / kernel 4.9
           - line: jetpack6
             name: JetPack 6 / L4T r36.5 / kernel 5.15
           - line: jetpack7
