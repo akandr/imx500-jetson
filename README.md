@@ -541,9 +541,10 @@ after editing the overlay.
 
 ```
 sudo tests/capture-check.sh
+sudo tests/reload-check.sh
 ```
 
-The script measures the frame rate of each mode at the default and the
+The first script measures the frame rate of each mode at the default and the
 highest setting, and of modes 0 and 1 at the lowest, and checks that no
 frame is missing. It compares a frame of the solid-colour test pattern
 with the programmed values, pixel for pixel, and checks that the colour
@@ -552,6 +553,11 @@ Argus delivers and fails on any VI error in the kernel log. With the
 tensor overlay it also counts the frames with valid output tensors,
 checks the auto exposure and changes the network. With the tensor node
 it streams both nodes together in every mode.
+
+The second script removes the module and loads it again three times,
+with no stream open. After each load the exposure and frame rate controls
+have to hold their defaults, and a stream with `override_enable` set has
+to run at the default frame rate.
 
 ## Notes
 
