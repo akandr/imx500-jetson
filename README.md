@@ -22,10 +22,10 @@ The camera films a monitor that plays video clips. The boxes, class areas
 and skeletons are the output of the network in the sensor, drawn by
 `tools/detectview.py`.
 
-Contents: [Status](#status), [Install](#install), [Capture](#capture),
-[Argus](#argus), [Neural network](#neural-network),
-[Jetson Nano](#jetson-nano), [Test](#test), [Limitations](#limitations),
-[Origin and license](#origin-and-license).
+[Status](#status) | [Install](#install) | [Capture](#capture) |
+[Argus](#argus) | [Neural network](#neural-network) |
+[Jetson Nano](#jetson-nano) | [Test](#test) | [Notes](#notes) |
+[Limitations](#limitations) | [Origin and license](#origin-and-license)
 
 ## Status
 
@@ -66,10 +66,18 @@ sudo ./install.sh
 sudo reboot
 ```
 
-For a camera in CAM1 run `sudo ./install.sh --cam1`. `--dual` is for a
-camera in each connector. With `--dkms` the module is built by DKMS, and
-the DKMS hook of the kernel package builds it again. The options can be
-combined, except `--cam1` with `--dual`.
+| Option | Effect |
+|---|---|
+| `--cam1` | camera in CAM1 |
+| `--dual` | a camera in each connector |
+| `--tensors` | neural network, tensors in rows after the image, see [Neural network](#neural-network) |
+| `--tensor-node` | neural network, tensors on a second video node, see [Tensor node](#tensor-node) |
+| `--dkms` | DKMS builds the module, again after a kernel update |
+| `--slow-i2c` | keep the I2C speed of the board, see [Loading](#loading) |
+| `--stock-tuning` | leave out the ISP tuning of this repository, see [Colour](#colour) |
+
+`--cam1` and `--dual` exclude each other, as do `--tensors` and
+`--tensor-node`.
 
 The installer builds the module, merges the device-tree overlay onto a
 copy of the tree the board boots, and points the default entry of
@@ -82,6 +90,22 @@ To remove the driver:
 sudo ./install.sh --uninstall
 sudo reboot
 ```
+
+### Orientation
+
+The sensor node in `dt/orin/tegra234-p3767-imx500-overlay.dts` takes two
+optional properties, `horizontal-mirror` and `vertical-flip`. Each changes
+the Bayer order, so `pixel_phase` of both modes has to follow:
+
+| Properties | `pixel_phase` |
+|---|---|
+| none | `rggb` |
+| `horizontal-mirror` | `grbg` |
+| `vertical-flip` | `gbrg` |
+| both | `bggr` |
+
+The driver does not probe when the two disagree. Run the installer again
+after editing the overlay.
 
 ## Capture
 
@@ -136,7 +160,7 @@ set a raw capture receives no frames. Clear both after an Argus session:
 v4l2-ctl -d /dev/video0 --set-ctrl=bypass_mode=0,override_enable=0
 ```
 
-## Test pattern
+### Test pattern
 
 The control `test_pattern` replaces the image with a pattern from the
 sensor:
@@ -162,7 +186,7 @@ Patterns 2, 3 and 4 in mode 0.
 sensor sends the upper 10. A colour bar is 506 pixels wide in modes 0 and
 1, and a frame of mode 1 shows the first four bars.
 
-## Temperature
+### Temperature
 
 The sensor reports its temperature through a hwmon device named `imx500`.
 The value is in millidegrees Celsius. The sensor measures only while it
@@ -172,7 +196,7 @@ streams, and a read without a stream fails with `ENODATA`.
 cat "$(dirname "$(grep -l imx500 /sys/class/hwmon/hwmon*/name)")/temp1_input"
 ```
 
-## Focus
+### Focus
 
 The lens has a manual focus ring. `tools/focusview.py` runs on the board
 and serves a web page with the live image, a 1:1 crop and a focus number
@@ -197,53 +221,43 @@ gst-launch-1.0 nvarguscamerasrc sensor-mode=1 num-buffers=30 ! \
     nvjpegenc ! multifilesink location=frame_%02d.jpg
 ```
 
+### Colour
+
 NVIDIA ships no ISP tuning for the IMX500. `isp/imx500.isp` holds white
 points and colour matrices for it, measured with a ColorChecker under
-four light sources.
+four light sources. The installer puts it in place.
 
-| Board | Tuning after `install.sh` |
-|---|---|
-| Orin, JetPack 7 | generic tuning of Argus with `isp/imx500.isp` |
-| Orin, JetPack 6 | IMX477, a sensor with the same pixel array |
-| Nano | generic tuning of L4T r32 |
+On JetPack 4 and 6 the file becomes
+`/var/nvidia/nvcam/settings/camera_overrides.isp`, on top of the generic
+tuning of Argus. An override file that is already there is kept.
 
-On JetPack 7 Argus reads the tuning from a NITO file. The installer
-copies the IMX477 file of the board to
+On JetPack 7 Argus reads the tuning from a NITO file and ignores the
+override file. The installer copies the file NVIDIA ships for the IMX477,
+a sensor with the same pixel array, to
 `/var/nvidia/nvcam/settings/imx500.nito` with the modes of this driver
 and sets `NVCAMERA_NITO_PATH` for `nvargus-daemon`. The variable applies
 to every camera Argus opens. At the next boot a service runs
 `tools/make-nito.py --override isp/imx500.isp` once. The tool lets Argus
 build its generic tuning with the override file and puts the result into
-`imx500.nito`. `--imx477-tuning` keeps the IMX477 copy.
-
-On the Nano the file is installed by hand:
-
-```
-sudo cp isp/imx500.isp /var/nvidia/nvcam/settings/camera_overrides.isp
-sudo rm -f /var/nvidia/nvcam/settings/nvcam_cache_*.bin
-sudo systemctl restart nvargus-daemon
-```
+`imx500.nito`. With `--stock-tuning` the IMX477 copy stays.
 
 A `camera_overrides.isp` written for another sensor stops Argus.
 
 ![ColorChecker through the ISP of the Orin with three tunings](docs/chart-isp-orin.jpg)
 
-Orin, JetPack 7.
+Orin with JetPack 7 under a neutral light.
 
 ![ColorChecker through the ISP of the Nano, generic tuning and override file](docs/chart-isp-nano.jpg)
 
-Nano.
+Nano under a warm, a neutral and a cool light.
 
 Mean CIE76 delta E of the 18 colour patches at equal lightness:
 
-| Board | Light | Generic tuning | IMX477 tuning | `isp/imx500.isp` |
+| Board | Lights | Generic tuning | IMX477 tuning | `isp/imx500.isp` |
 |---|---|---|---|---|
-| Orin | neutral | 11.4 | 6.3 | 4.5 |
-| Orin | neutral and 4000 K | 9.9 | 7.9 | 4.8 |
-| Nano | warm | 14.5 | | 4.9 |
-| Nano | 4000 K | 9.6 | | 6.2 |
-| Nano | neutral | 15.7 | | 3.9 |
-| Nano | cool | 11.4 | | 4.9 |
+| Orin, JetPack 7 | 2 | 9.9 to 11.4 | 6.3 to 7.9 | 4.5 to 4.8 |
+| Orin, JetPack 6 | 3 | 9.3 to 13.5 | | 4.4 to 5.4 |
+| Nano | 4 | 9.6 to 15.7 | | 3.9 to 6.2 |
 
 ## Neural network
 
@@ -551,25 +565,10 @@ normalisation folded into its first convolution went through these steps.
 Its class scores in the sensor follow the float model with a correlation
 of 0.998 over 360 frames.
 
-## Orientation
-
-The sensor node in `dt/orin/tegra234-p3767-imx500-overlay.dts` takes two
-optional properties, `horizontal-mirror` and `vertical-flip`. Each changes
-the Bayer order, so `pixel_phase` of both modes has to follow:
-
-| Properties | `pixel_phase` |
-|---|---|
-| none | `rggb` |
-| `horizontal-mirror` | `grbg` |
-| `vertical-flip` | `gbrg` |
-| both | `bggr` |
-
-The driver does not probe when the two disagree. Run the installer again
-after editing the overlay.
-
 ## Jetson Nano
 
-The installer takes `--tensors`, `--dkms` and `--slow-i2c` on the Nano.
+The installer takes `--tensors`, `--dkms`, `--slow-i2c` and
+`--stock-tuning` on the Nano.
 The board has one camera connector.
 
 With `--tensors` every mode carries tensor rows:
@@ -650,8 +649,7 @@ mode 0 runs on JetPack 7, and 6 ms in mode 1.
 - The output of the networks other than SqueezeNet and EfficientDet Lite0
   was checked by eye against the scene.
 - With the IMX477 tuning frames turn magenta towards the edges.
-  `isp/imx500.isp` was measured on one camera and is not tested on
-  JetPack 6.
+  `isp/imx500.isp` was measured on one camera.
 - Auto exposure needs the firmware and a mode with tensor lines, or the
   tensor node. It switches together with the white balance of the
   network input.
@@ -667,50 +665,19 @@ Copyright (C) 2026 Artur Andrzejczak.
 
 Development was assisted with Claude.
 
-The driver is new code for the tegracam framework. It builds on the
-following work:
+The driver is new code for the tegracam framework. It builds on:
 
-- Register sequences, timing constants, the sensor start-up order and
-  the firmware download sequence come from the IMX500 driver in the
-  Raspberry Pi kernel,
-  [`drivers/media/i2c/imx500.c`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/media/i2c/imx500.c),
-  Copyright (C) 2024 Raspberry Pi Ltd, GPL-2.0.
-- The RP2040 command format and its block cache protocol come from
-  [`drivers/spi/spi-rp2040-gpio-bridge.c`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/spi/spi-rp2040-gpio-bridge.c)
-  in the same tree, Copyright (C) 2023, 2024 Raspberry Pi Ltd, GPL-2.0+.
-- The layout of the tensor lines follows `imx500_tensor_parser.cpp` and
-  its flatbuffer schema in
-  [Raspberry Pi's libcamera](https://github.com/raspberrypi/libcamera/tree/next/src/ipa/rpi/cam_helper/imx500_tensor_parser),
-  Copyright (C) 2024 Raspberry Pi Ltd, BSD-2-Clause. The default white
-  balance gains come from the tuning file `imx500.json` in the same tree.
-- The keys of the network description that `tools/detectview.py` reads
-  follow
-  [`imx500.py`](https://github.com/raspberrypi/picamera2/blob/main/picamera2/devices/imx500/imx500.py)
-  of Raspberry Pi's picamera2, Copyright (c) 2021 Raspberry Pi,
-  BSD-2-Clause. No code is taken from it.
-- The PoseNet decoder of `tools/postprocess.py` uses the method of
-  PersonLab (Papandreou et al., ECCV 2018). The tensor layout, the edges
-  of the skeleton and the clipping of the offsets follow
-  `posenet_decoder.cpp` in Sony's
-  [aitrios-rpi-application-module-library](https://github.com/SonySemiconductorSolutions/aitrios-rpi-application-module-library),
-  Copyright 2022 Google LLC, Apache-2.0.
-- The HigherHRNet decoder of `tools/postprocess.py` groups keypoints by
-  their tags, the method of associative embedding (Newell et al., NIPS
-  2017). The tensor layout, the order of the keypoints and two thresholds
-  follow
-  [`postprocess_highernet.py`](https://github.com/raspberrypi/picamera2/blob/main/picamera2/devices/imx500/postprocess_highernet.py)
-  of Raspberry Pi's picamera2, Copyright (c) 2021 Raspberry Pi,
-  BSD-2-Clause.
-- The temperature register and the auto exposure registers with their
-  units are documented in
-  [`libcamera_image_sensor_register.h`](https://github.com/SonySemiconductorSolutions/senscord-rpicam-imx500/blob/main/public/component/libcamera_image/src/libcamera_image_sensor_register.h)
-  and `rpicam_app_adapter.cpp` of Sony's senscord-rpicam-imx500,
-  Copyright 2023 Sony Semiconductor Solutions Corporation, Apache-2.0. No
-  code is taken from it.
-- The tegracam glue follows NVIDIA's `imx219.c` sensor driver, and the
-  device-tree overlay follows NVIDIA's
-  `tegra234-p3767-camera-p3768-imx219-A` overlay. Both are from Jetson
-  Linux, Copyright NVIDIA Corporation, GPL-2.0.
+| Source | License | Taken from it |
+|---|---|---|
+| [`imx500.c`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/media/i2c/imx500.c), Raspberry Pi kernel | GPL-2.0 | register sequences, timing constants, start-up order, firmware download sequence |
+| [`spi-rp2040-gpio-bridge.c`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/spi/spi-rp2040-gpio-bridge.c), Raspberry Pi kernel | GPL-2.0+ | RP2040 command format and block cache protocol |
+| [`imx500_tensor_parser.cpp`](https://github.com/raspberrypi/libcamera/tree/next/src/ipa/rpi/cam_helper/imx500_tensor_parser) and `imx500.json`, Raspberry Pi libcamera | BSD-2-Clause | layout of the tensor lines, default white balance gains |
+| [`imx500.py`](https://github.com/raspberrypi/picamera2/blob/main/picamera2/devices/imx500/imx500.py) and [`postprocess_highernet.py`](https://github.com/raspberrypi/picamera2/blob/main/picamera2/devices/imx500/postprocess_highernet.py), picamera2 | BSD-2-Clause | keys of the network description, HigherHRNet tensor layout and thresholds |
+| `posenet_decoder.cpp`, Sony [aitrios-rpi-application-module-library](https://github.com/SonySemiconductorSolutions/aitrios-rpi-application-module-library) | Apache-2.0 | PoseNet tensor layout, skeleton edges, clipping of the offsets |
+| [`libcamera_image_sensor_register.h`](https://github.com/SonySemiconductorSolutions/senscord-rpicam-imx500/blob/main/public/component/libcamera_image/src/libcamera_image_sensor_register.h), Sony senscord-rpicam-imx500 | Apache-2.0 | temperature and auto exposure registers with their units |
+| `imx219.c` and its overlay, NVIDIA Jetson Linux | GPL-2.0 | structure of the tegracam glue and of the device-tree overlay |
+
+The source files name the copyright holders.
 
 The Argus tuning file is built on the board from the file NVIDIA installs
 there and from the configuration Argus writes. This repository holds no

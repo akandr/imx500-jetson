@@ -28,7 +28,8 @@
 # and a backup of extlinux.conf stay in place. On JetPack 7 it also writes
 # an Argus tuning file and points nvargus-daemon at it. A service builds
 # the tuning from isp/imx500.isp at the next boot, when the camera answers.
-# --imx477-tuning keeps the copy of the IMX477 tuning.
+# On older releases isp/imx500.isp becomes the override file of Argus.
+# --stock-tuning leaves the tuning of NVIDIA in place.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -42,7 +43,7 @@ DKMS=""
 FAST_I2C=1
 for arg in "$@"; do
 	case "$arg" in
-	--imx477-tuning) OWN_TUNING="" ;;
+	--stock-tuning)	OWN_TUNING="" ;;
 	--uninstall)	UNINSTALL=1 ;;
 	--tensors)	TENSORS=rows ;;
 	--tensor-node)	TENSORS=node ;;
@@ -51,7 +52,7 @@ for arg in "$@"; do
 	--dkms)		DKMS=1 ;;
 	--fast-i2c)	;;
 	--slow-i2c)	FAST_I2C="" ;;
-	*)		echo "usage: $0 [--cam1 | --dual] [--tensors | --tensor-node] [--dkms] [--slow-i2c] [--imx477-tuning] | --uninstall" >&2; exit 2 ;;
+	*)		echo "usage: $0 [--cam1 | --dual] [--tensors | --tensor-node] [--dkms] [--slow-i2c] [--stock-tuning] | --uninstall" >&2; exit 2 ;;
 	esac
 done
 
@@ -174,6 +175,10 @@ if [ -n "$UNINSTALL" ]; then
 		rmdir --ignore-fail-on-non-empty "$(dirname "$NITO_CONF")"
 		systemctl daemon-reload
 		echo "removed the Argus tuning file and the nvargus-daemon drop-in"
+	fi
+	if cmp -s isp/imx500.isp "$NITO_DIR/camera_overrides.isp"; then
+		rm -f "$NITO_DIR/camera_overrides.isp" "$NITO_DIR"/nvcam_cache_*.bin
+		echo "removed the Argus override file"
 	fi
 	echo
 	echo "Uninstalled. Reboot to go back to the stock device tree."
@@ -354,6 +359,21 @@ if grep -q "^# R39 " /etc/nv_tegra_release; then
 		fi
 	else
 		echo "no $NITO_DIR/imx477.nito, skipping (Argus is not installed)"
+	fi
+fi
+
+# Before JetPack 7 Argus reads the override file directly.
+if ! grep -q "^# R39 " /etc/nv_tegra_release && [ -d "$NITO_DIR" ]; then
+	OVR=$NITO_DIR/camera_overrides.isp
+	if [ -z "$OWN_TUNING" ]; then
+		! cmp -s isp/imx500.isp "$OVR" || rm -f "$OVR" "$NITO_DIR"/nvcam_cache_*.bin
+	elif [ -e "$OVR" ] && ! cmp -s isp/imx500.isp "$OVR"; then
+		echo "NOTE: keeping $OVR, it is not isp/imx500.isp."
+		echo "  Argus does not start with one written for another sensor."
+	else
+		install -m 664 isp/imx500.isp "$OVR"
+		rm -f "$NITO_DIR"/nvcam_cache_*.bin
+		echo "installed isp/imx500.isp as the Argus override file"
 	fi
 fi
 
