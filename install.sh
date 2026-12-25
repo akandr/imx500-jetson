@@ -6,7 +6,7 @@
 # JetPack 6 or 7. Run on the board, then reboot.
 #
 #   sudo ./install.sh [--cam1 | --dual] [--tensors | --tensor-node] [--dkms]
-#                     [--fast-i2c]
+#                     [--slow-i2c]
 #   sudo ./install.sh --uninstall
 #
 # The camera is expected in CAM0, or in CAM1 with --cam1. --dual is for a
@@ -16,7 +16,8 @@
 # video node and the image modes keep their size. Both need the firmware
 # files, see the README. With
 # --dkms the module is built by DKMS and built again for a new kernel.
-# --fast-i2c sets the I2C bus of the camera connectors to 1 MHz.
+# The I2C bus of the camera connectors is set to 1 MHz. --slow-i2c keeps
+# the speed of the board.
 #
 # Builds the module, merges the overlay onto a copy of the booted device
 # tree and points the default extlinux entry at that copy. The stock tree
@@ -31,7 +32,7 @@ UNINSTALL=""
 TENSORS=""
 CAM=""
 DKMS=""
-FAST_I2C=""
+FAST_I2C=1
 for arg in "$@"; do
 	case "$arg" in
 	--uninstall)	UNINSTALL=1 ;;
@@ -40,8 +41,9 @@ for arg in "$@"; do
 	--cam1)		CAM=cam1- ;;
 	--dual)		CAM=dual- ;;
 	--dkms)		DKMS=1 ;;
-	--fast-i2c)	FAST_I2C=1 ;;
-	*)		echo "usage: $0 [--cam1 | --dual] [--tensors] [--dkms] [--fast-i2c] | --uninstall" >&2; exit 2 ;;
+	--fast-i2c)	;;
+	--slow-i2c)	FAST_I2C="" ;;
+	*)		echo "usage: $0 [--cam1 | --dual] [--tensors | --tensor-node] [--dkms] [--slow-i2c] | --uninstall" >&2; exit 2 ;;
 	esac
 done
 

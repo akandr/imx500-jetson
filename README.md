@@ -264,9 +264,10 @@ uploads and to its own, and its next loads send them again:
 | fourth | 3 | 5.3 s |
 | fifth | 1 | 3.8 s |
 
-The kernel log gives the number of blocks with every load. A block takes
-0.37 s over I2C. `sudo ./install.sh --fast-i2c` sets the I2C bus of the
-camera connectors to 1 MHz, and a block then takes 0.24 s.
+The kernel log gives the number of blocks with every load. The loads of
+the table ran at the bus speed of the board, 0.37 s for a block. The
+installer sets the I2C bus of the camera connectors to 1 MHz, and a block
+takes 0.24 s. `--slow-i2c` keeps the speed of the board.
 
 The cache needs MD5 in the kernel (`CONFIG_CRYPTO_MD5`). Without it every
 load goes over I2C.
@@ -580,7 +581,7 @@ mode 0 runs on JetPack 7, and 6 ms in mode 1.
 
 ## Limitations
 
-- The first load of a network file takes 32 to 45 s for each megabyte.
+- The first load of a network file takes about 30 s for each megabyte.
 - The output of the networks other than SqueezeNet and EfficientDet Lite0
   was checked by eye against the scene.
 - With more than 154 lines of output tensors in mode 1, or more than 60
