@@ -24,6 +24,9 @@
 # the 16:9 streams it loads the smallest other network file of
 # /lib/firmware and then the first network again.
 #
+# With the tensor node it streams both nodes together in every mode and
+# counts the frames of each and the valid output tensors.
+#
 # Needs v4l2-ctl and python3 with numpy.
 set -uo pipefail
 
@@ -49,10 +52,15 @@ H0=$(height 4032)
 H1=$(height 2016)
 [ -n "$H0" ] && [ -n "$H1" ] || { echo "ERROR: $DEV lists no IMX500 modes" >&2; exit 2; }
 TENSORS=""
-if [ "$H0" != 3040 ]; then
+TDEV=""
+bus=${node##*/}
+for d in /dev/video*; do
+	v4l2-ctl -d "$d" --info 2>/dev/null | grep -q "imx500-dnn ${bus%%-*}-" && TDEV=$d
+done
+if [ "$H0" != 3040 ] || [ -n "$TDEV" ]; then
 	TENSORS=$(cat "$node/network" 2>/dev/null)
 	[ -n "$TENSORS" ] || { echo "ERROR: no network is loaded, see the kernel log" >&2; exit 2; }
-	echo "network $TENSORS"
+	echo "network $TENSORS${TDEV:+, tensor node $TDEV}"
 fi
 
 # The test leaves the frame rate control at its default. Argus leaves
@@ -327,7 +335,9 @@ check_auto() {
 # check_argus <mode> <width> <height> <fps>
 # A stream in a mode without tensor lines must not block the next load.
 check_reload() {
-	local cur other="" size best=0 f
+	local cur other="" size best=0 f how=" after a stream without tensor lines"
+
+	[ -z "$TDEV" ] || how=" with the tensor node"
 
 	cur=$(readlink -f "/lib/firmware/$TENSORS")
 	for f in /lib/firmware/imx500_network*.rpk; do
@@ -342,9 +352,37 @@ check_reload() {
 		echo "skip: network change, /lib/firmware holds one network file"
 	elif echo "$other" > "$node/network" 2>/dev/null &&
 	     echo "$TENSORS" > "$node/network" 2>/dev/null; then
-		echo "ok:   network change after a stream without tensor lines"
+		echo "ok:   network change$how"
 	else
-		fail "network change after a stream without tensor lines"
+		fail "network change$how"
+	fi
+}
+# Both nodes at once. The image node starts first: a mode change under a
+# running tensor node restarts the sensor and costs one frame.
+# check_node <width> <height> <fps> <frames>
+check_node() {
+	local w=$1 h=$2 lines got missing valid
+
+	set_rate "$w" "$h" default
+	lines=$(v4l2-ctl -d "$TDEV" --get-fmt-video | sed -n 's/.*Width\/Height *: [0-9]*\/\([0-9]*\).*/\1/p')
+	timeout 90 v4l2-ctl -d "$DEV" --stream-mmap --stream-count=$(($4 + 3 * $3)) \
+		--verbose > "$TMP/image.log" 2>&1 &
+	sleep 1
+	timeout 60 v4l2-ctl -d "$TDEV" --stream-mmap --stream-count="$4" \
+		--stream-to="$TMP/frames.raw" >/dev/null 2>&1
+	wait
+	read -r got missing < <(python3 "$TMP/rate.py" < "$TMP/image.log")
+	valid=$(python3 "$TOOLS/tensors.py" "$TMP/frames.raw" 2560 "$lines" --all 2>/dev/null |
+		grep -c 'output valid')
+	rm -f "$TMP/frames.raw" "$TMP/image.log"
+	if [ -z "${got:-}" ]; then
+		fail "${w}x${h} with the tensor node: no image frames"
+	elif [ "$missing" != 0 ]; then
+		fail "${w}x${h} with the tensor node: $missing image frames missing"
+	elif [ "$valid" -lt $(($4 / 4)) ]; then
+		fail "${w}x${h}: output tensors valid in $valid of $4 frames of the tensor node"
+	else
+		echo "ok:   ${w}x${h} at $got fps with the tensor node, output tensors valid in $valid of $4 frames"
 	fi
 }
 
@@ -373,6 +411,10 @@ check_rate    4032 "$H0" default  10   40
 if [ -z "$TENSORS" ]; then
 	check_rate    4032 "$H0" 13400000 13.4 54
 	check_pattern 4032 "$H0" 13400000 80
+elif [ -n "$TDEV" ]; then
+	check_pattern 4032 "$H0" default 60
+	check_node    4032 "$H0" 10 20
+	check_auto    4032 "$H0" 10 30
 else
 	check_pattern 4032 "$H0" default 60
 	check_tensors 4032 "$H0" 6
@@ -384,6 +426,10 @@ check_rate    2016 "$H1" default  30   120
 if [ -z "$TENSORS" ]; then
 	check_rate    2016 "$H1" 50000000 50   200
 	check_pattern 2016 "$H1" 50000000 300
+elif [ -n "$TDEV" ]; then
+	check_pattern 2016 "$H1" default 180
+	check_node    2016 "$H1" 30 60
+	check_auto    2016 "$H1" 30 60
 else
 	check_pattern 2016 "$H1" default 180
 	check_tensors 2016 "$H1" 20
@@ -391,20 +437,35 @@ else
 	check_auto    2016 "$H1" 30 60
 fi
 check_rate    2016 "$H1" 500000   0.5  4
-check_rate    3840 2160  default  15   45
-check_rate    3840 2160  18700000 18.7 75
-check_pattern 3840 2160  18700000 112
-check_rate    1920 1080  default  60   240
-check_rate    1920 1080  69000000 69   276
-check_pattern 1920 1080  69000000 414
+if [ -n "$TDEV" ]; then
+	# inference runs in every mode and bounds its frame rate
+	check_rate    3840 2160  default  12   36
+	check_pattern 3840 2160  default  72
+	check_node    3840 2160  12 24
+	check_rate    1920 1080  default  36   144
+	check_pattern 1920 1080  default  216
+	check_node    1920 1080  36 72
+else
+	check_rate    3840 2160  default  15   45
+	check_rate    3840 2160  18700000 18.7 75
+	check_pattern 3840 2160  18700000 112
+	check_rate    1920 1080  default  60   240
+	check_rate    1920 1080  69000000 69   276
+	check_pattern 1920 1080  69000000 414
+fi
 [ -z "$TENSORS" ] || check_reload
 
 if [ -z "$RAW_ONLY" ] && gst-inspect-1.0 nvarguscamerasrc >/dev/null 2>&1; then
 	check_argus 0 4032 "$H0" 10
 	check_argus 1 2016 "$H1" 30
 	[ -n "$TENSORS" ] || check_argus 1 2016 "$H1" 50
-	check_argus 2 3840 2160 18
-	check_argus 3 1920 1080 60
+	if [ -n "$TDEV" ]; then
+		check_argus 2 3840 2160 12
+		check_argus 3 1920 1080 36
+	else
+		check_argus 2 3840 2160 18
+		check_argus 3 1920 1080 60
+	fi
 fi
 
 log=$(dmesg | sed -n "/$MARK/,\$p")
