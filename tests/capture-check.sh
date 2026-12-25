@@ -20,9 +20,9 @@
 # default and the 16:9 modes stay without tensor lines. The test
 # also counts the frames with valid output tensors and checks that the
 # input tensor shows the inference window and that the sensor's auto
-# exposure holds the image level and the frame rate. After
-# the 16:9 streams it loads the smallest other network file of
-# /lib/firmware and then the first network again.
+# exposure holds the image level, and the frame rate at an exposure bias
+# of 0 and +2 EV. After the 16:9 streams it loads the smallest other
+# network file of /lib/firmware and then the first network again.
 #
 # With the tensor node it streams both nodes together in every mode and
 # counts the frames of each and the valid output tensors.
@@ -70,7 +70,7 @@ restore() {
 
 	def=$(v4l2-ctl -d "$DEV" -l | sed -n 's/.*frame_rate.* default=\([0-9]*\).*/\1/p')
 	v4l2-ctl -d "$DEV" --set-ctrl=bypass_mode=0,override_enable=0${def:+,frame_rate=$def}
-	v4l2-ctl -d "$DEV" --set-ctrl=test_pattern=0${TENSORS:+,auto_exposure=1}
+	v4l2-ctl -d "$DEV" --set-ctrl=test_pattern=0${TENSORS:+,auto_exposure=1,auto_exposure_bias=6}
 	[ ! -e "$node/inference_window" ] || echo "0 0 4056 3040" > "$node/inference_window"
 	rm -rf "$TMP"
 }
@@ -336,7 +336,10 @@ check_auto() {
 		fail "${w}x${h} auto exposure: $a1 and $a2 at two settings of the exposure control"
 	fi
 	check_rate "$w" "$h" default "$3" "$4" " with auto exposure"
-	v4l2-ctl -d "$DEV" --set-ctrl=auto_exposure=1
+	# +2 EV takes the firmware to its longest shutter time
+	v4l2-ctl -d "$DEV" --set-ctrl=auto_exposure_bias=12
+	check_rate "$w" "$h" default "$3" "$4" " with auto exposure at +2 EV"
+	v4l2-ctl -d "$DEV" --set-ctrl=auto_exposure_bias=6,auto_exposure=1
 }
 
 # The buffers that reach the sink are counted. gst-launch exits with 0 when
