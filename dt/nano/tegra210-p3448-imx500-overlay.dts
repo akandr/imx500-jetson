@@ -1,0 +1,125 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ *
+ * Sony IMX500 (Raspberry Pi AI Camera) in the camera connector of the
+ * Jetson Nano 2GB Developer Kit (P3448-0003 + P3542), L4T r32.
+ *
+ * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+ *
+ * The camera graph is the one of the stock tree for the IMX219:
+ *   tegra210-camera-rbpcv2-imx219.dtsi
+ *   Copyright (c) 2018-2019, NVIDIA CORPORATION
+ */
+
+/ {
+	overlay-name = "Camera IMX500 (Raspberry Pi AI Camera)";
+	compatible = "nvidia,p3542-0000+p3448-0003";
+
+	fragment@0 {
+		target = <&imx219_single_cam0>;
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@1 {
+		target = <&i2c7>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			imx500_cam: imx500_a@1a {
+				compatible = "sony,imx500";
+				reg = <0x1a>;
+
+				devnode = "video0";
+
+				/* 4032 x 3040 at 1.55 um */
+				physical_w = "6.250";
+				physical_h = "4.712";
+
+				sensor_model = "imx500";
+
+				/* CAM0_PWDN */
+				enable-gpios = <&gpio 151 0>;
+
+				/include/ "../orin/imx500-modes.dtsi"
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						reg = <0>;
+						imx500_out0: endpoint {
+							port-index = <0>;
+							bus-width = <2>;
+							remote-endpoint =
+								<&rbpcv2_imx219_csi_in0>;
+						};
+					};
+				};
+			};
+		};
+	};
+
+	fragment@2 {
+		target = <&rbpcv2_imx219_csi_in0>;
+		__overlay__ {
+			remote-endpoint = <&imx500_out0>;
+		};
+	};
+
+	/* RBPCV3 is the IMX477 module, see the overlay for the Orin. */
+	fragment@3 {
+		target = <&cam_module0>;
+		__overlay__ {
+			badge = "porg_front_RBPCV3";
+		};
+	};
+
+	fragment@4 {
+		target = <&cam_module0_drivernode0>;
+		__overlay__ {
+			devname = "imx500 6-001a";
+			proc-device-tree =
+				"/proc/device-tree/host1x/i2c@546c0000/imx500_a@1a";
+		};
+	};
+
+	/*
+	 * dtc 1.4.5 of L4T r32 takes no second definition of a node. The VI
+	 * of the Tegra X1 drops a frame that takes more than 200 ms.
+	 */
+	fragment@5 {
+		target-path = "/host1x/i2c@546c0000/imx500_a@1a";
+		__overlay__ {
+			mode0 {
+				tegra_sinterface = "serial_a";
+				min_framerate = "6000000";
+				max_exp_time = "166000";
+			};
+
+			mode1 {
+				tegra_sinterface = "serial_a";
+				min_framerate = "6000000";
+				max_exp_time = "166000";
+			};
+
+			mode2 {
+				tegra_sinterface = "serial_a";
+				min_framerate = "6000000";
+				max_exp_time = "166000";
+			};
+
+			mode3 {
+				tegra_sinterface = "serial_a";
+				min_framerate = "6000000";
+				max_exp_time = "166000";
+			};
+		};
+	};
+};

@@ -1,0 +1,88 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ *
+ * Tensor node for the Sony IMX500 in CAM0 of the Jetson Xavier NX: a
+ * second video node with the tensor lines, sent by the sensor on virtual
+ * channel 1. Applied after the overlay of the camera connector.
+ *
+ * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+ *
+ * The stock tree has one VI port and one CSI channel for each connector.
+ * The pair of CAM1 is pointed at the CSI port of CAM0 here, so CAM1 is
+ * not usable with this overlay.
+ */
+
+/ {
+	fragment@10 {
+		target = <&imx219_cam1>;
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@11 {
+		target = <&rbpcv2_imx219_vi_in1>;
+		__overlay__ {
+			port-index = <0>;
+			vc-id = <1>;
+		};
+	};
+
+	fragment@12 {
+		target = <&rbpcv2_imx219_csi_in1>;
+		__overlay__ {
+			port-index = <0>;
+			remote-endpoint = <&imx500_tensors_out0>;
+		};
+	};
+};
+
+&imx500_cam {
+	/* the frame rates at the blanking for inference */
+	mode0 {
+		max_framerate = "10000000";
+	};
+
+	mode1 {
+		max_framerate = "30000000";
+	};
+
+	mode2 {
+		max_framerate = "12000000";
+		default_framerate = "12000000";
+	};
+
+	mode3 {
+		max_framerate = "36000000";
+		default_framerate = "36000000";
+	};
+
+	imx500_tensors: tensors {
+		/include/ "../orin/imx500-tensor-node.dtsi"
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				imx500_tensors_out0: endpoint {
+					port-index = <0>;
+					bus-width = <2>;
+					remote-endpoint =
+						<&rbpcv2_imx219_csi_in1>;
+				};
+			};
+		};
+	};
+};
+
+/* The CSI-2 interface of CAM0. */
+&imx500_tensors {
+	mode0 {
+		tegra_sinterface = "serial_a";
+	};
+};

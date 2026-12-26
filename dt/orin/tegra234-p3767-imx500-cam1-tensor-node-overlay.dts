@@ -1,0 +1,120 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ *
+ * Tensor node for the Sony IMX500 in CAM1: a second video node with the
+ * tensor lines, sent by the sensor on virtual channel 1. Applied after the
+ * overlay of the camera connector.
+ *
+ * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+ */
+
+/ {
+	fragment@1 {
+		target-path = "/";
+		__overlay__ {
+
+			tegra-capture-vi {
+				num-channels = <2>;
+				ports {
+					port@1 {
+						reg = <1>;
+						imx500_vi_tensors1: endpoint {
+							port-index = <2>;
+							bus-width = <2>;
+							vc-id = <1>;
+							remote-endpoint =
+								<&imx500_csi_tensors_out1>;
+						};
+					};
+				};
+			};
+
+			bus@0 {
+
+				host1x@13e00000 {
+
+					nvcsi@15a00000 {
+						num-channels = <2>;
+
+						channel@1 {
+							reg = <1>;
+							ports {
+								#address-cells = <1>;
+								#size-cells = <0>;
+
+								port@0 {
+									reg = <0>;
+									imx500_csi_tensors_in1: endpoint@0 {
+										port-index = <2>;
+										bus-width = <2>;
+										remote-endpoint =
+											<&imx500_tensors_out1>;
+									};
+								};
+								port@1 {
+									reg = <1>;
+									imx500_csi_tensors_out1: endpoint@1 {
+										remote-endpoint =
+											<&imx500_vi_tensors1>;
+									};
+								};
+							};
+						};
+					};
+				};
+			};
+		};
+	};
+};
+
+&imx500_cam {
+	/* the frame rates at the blanking for inference */
+	mode0 {
+		max_framerate = "10000000";
+	};
+
+	mode1 {
+		max_framerate = "30000000";
+	};
+
+	/* above 12.3 fps the tensor frames of this mode arrive cut */
+	mode2 {
+		max_framerate = "12000000";
+		default_framerate = "12000000";
+	};
+
+	mode3 {
+		max_framerate = "36000000";
+		default_framerate = "36000000";
+	};
+
+	imx500_tensors: tensors {
+		/include/ "imx500-tensor-node.dtsi"
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				imx500_tensors_out1: endpoint {
+					port-index = <2>;
+					bus-width = <2>;
+					remote-endpoint =
+						<&imx500_csi_tensors_in1>;
+				};
+			};
+		};
+	};
+};
+
+/* The CSI-2 interface of CAM1. */
+&imx500_tensors {
+	mode0 {
+		tegra_sinterface = "serial_c";
+		lane_polarity = "0";
+	};
+};

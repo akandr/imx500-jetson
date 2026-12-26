@@ -1,0 +1,15 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ *
+ * Modes with tensor lines for the Sony IMX500. Applied after the overlay
+ * of the camera connector, which carries the imx500_cam label.
+ *
+ * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+ */
+
+&imx500_cam {
+	/include/ "imx500-tensor-modes.dtsi"
+};

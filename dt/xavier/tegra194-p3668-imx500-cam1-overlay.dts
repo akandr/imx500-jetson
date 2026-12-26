@@ -1,0 +1,113 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ *
+ * Sony IMX500 (Raspberry Pi AI Camera) in CAM1 of the Jetson Xavier NX
+ * Developer Kit (P3668 + P3509), L4T r35.
+ *
+ * Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+ *
+ * The stock tree carries the camera graph of an IMX219 in this connector.
+ * The overlay disables that sensor and points the graph at the IMX500.
+ */
+
+/ {
+	overlay-name = "Camera IMX500 (Raspberry Pi AI Camera) in CAM1";
+	jetson-header-name = "Jetson Nano CSI Connector";
+	compatible = "nvidia,p3509-0000+p3668-0000",
+		     "nvidia,p3509-0000+p3668-0001",
+		     "nvidia,p3449-0000+p3668-0000",
+		     "nvidia,p3449-0000+p3668-0001";
+
+	fragment@0 {
+		target = <&imx219_cam1>;
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@1 {
+		target = <&i2c_1>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			imx500_cam: imx500_c@1a {
+				compatible = "sony,imx500";
+				reg = <0x1a>;
+
+				devnode = "video0";
+
+				/* 4032 x 3040 at 1.55 um */
+				physical_w = "6.250";
+				physical_h = "4.712";
+
+				sensor_model = "imx500";
+
+				/* CAM1_PWDN */
+				enable-gpios = <&tegra_main_gpio 0x7d 0>;
+
+				/include/ "../orin/imx500-modes.dtsi"
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						reg = <0>;
+						imx500_out1: endpoint {
+							port-index = <2>;
+							bus-width = <2>;
+							remote-endpoint =
+								<&rbpcv2_imx219_csi_in1>;
+						};
+					};
+				};
+			};
+		};
+	};
+
+	fragment@2 {
+		target = <&rbpcv2_imx219_csi_in1>;
+		__overlay__ {
+			remote-endpoint = <&imx500_out1>;
+		};
+	};
+
+	fragment@3 {
+		target = <&cam_module1>;
+		__overlay__ {
+			badge = "jakku_rear_RBPCV3";
+		};
+	};
+
+	fragment@4 {
+		target = <&cam_module1_drivernode0>;
+		__overlay__ {
+			devname = "imx500 10-001a";
+			proc-device-tree =
+				"/proc/device-tree/cam_i2cmux/i2c@1/imx500_c@1a";
+		};
+	};
+};
+
+/* The CSI-2 interface of CAM1. */
+&imx500_cam {
+	mode0 {
+		tegra_sinterface = "serial_c";
+	};
+
+	mode1 {
+		tegra_sinterface = "serial_c";
+	};
+
+	mode2 {
+		tegra_sinterface = "serial_c";
+	};
+
+	mode3 {
+		tegra_sinterface = "serial_c";
+	};
+};
