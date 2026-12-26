@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+#
+# ISP override for the IMX500. Measured on the Jetson Nano with
+# a ColorChecker under four light sources.
+
+# White balance: the white of each source, raw R, Gr, Gb and B
+# scaled so that the largest is 900. The clamps the generic tuning
+# puts on the white estimate are opened up.
+awb.v4.FusionNumLights = 8;
+awb.v4.FusionLights[0] = {567,900,900,334}; # source A, warm
+awb.v4.FusionLights[1] = {435,900,900,411}; # source B, 4000 K
+awb.v4.FusionLights[2] = {327,900,900,580}; # source D, cool
+awb.v4.FusionLights[3] = {567,900,900,334}; # source A, warm
+awb.v4.FusionLights[4] = {420,900,900,481}; # source C, neutral
+awb.v4.FusionLights[5] = {327,900,900,580}; # source D, cool
+awb.v4.FusionLights[6] = {435,900,900,411}; # source B, 4000 K
+awb.v4.FusionLights[7] = {420,900,900,481}; # source C, neutral
+awb.v4.FusionInitLight = 4;
+awb.LowU = 0.05;
+awb.HighU = 4.0;
+awb.GrayLineThickness = 1.0;
+awb.NumGrayLineSoftClampPoints = 0;
+awb.v4.LowU = 0.05;
+awb.v4.HighU = 4.0;
+awb.v4.GrayLineThickness = 1.0;
+awb.v4.NumGrayLineSoftClampPoints = 0;
+
+# Weight of each light in the white estimate. The generic tuning
+# favours the last slots.
+awb.v4.GrayProbCoffs = {1, 2, 1, 1, 1, 1, 2, 1, 1, 1, 1, 0};
+
+# The lux prior of the generic tuning pulls the white towards a
+# daylight setting of another sensor in bright scenes.
+awb.v4.FusionUseLux = FALSE;
+
+# Colour matrices by the colour temperature the ISP estimates. Each
+# row is an input channel.
+colorCorrection.numColorCorrectionMatrices = 4;
+colorCorrection.set[0].cct = 3000;
+colorCorrection.set[0].ccMatrix[0] = { 1.6997, -0.2819, 0.1483, 0.0 };
+colorCorrection.set[0].ccMatrix[1] = { -0.6850, 1.4709, -0.8332, 0.0 };
+colorCorrection.set[0].ccMatrix[2] = { -0.0147, -0.1890, 1.6849, 0.0 };
+colorCorrection.set[0].ccMatrix[3] = { 0.0, 0.0, 0.0, 1.0 };
+colorCorrection.set[1].cct = 4000;
+colorCorrection.set[1].ccMatrix[0] = { 1.6788, -0.2022, 0.1014, 0.0 };
+colorCorrection.set[1].ccMatrix[1] = { -0.6788, 1.3843, -0.5879, 0.0 };
+colorCorrection.set[1].ccMatrix[2] = { 0.0000, -0.1821, 1.4865, 0.0 };
+colorCorrection.set[1].ccMatrix[3] = { 0.0, 0.0, 0.0, 1.0 };
+colorCorrection.set[2].cct = 5000;
+colorCorrection.set[2].ccMatrix[0] = { 1.6579, -0.2104, 0.1048, 0.0 };
+colorCorrection.set[2].ccMatrix[1] = { -0.6643, 1.4958, -0.5461, 0.0 };
+colorCorrection.set[2].ccMatrix[2] = { 0.0064, -0.2854, 1.4413, 0.0 };
+colorCorrection.set[2].ccMatrix[3] = { 0.0, 0.0, 0.0, 1.0 };
+colorCorrection.set[3].cct = 6500;
+colorCorrection.set[3].ccMatrix[0] = { 1.7089, -0.1565, 0.0724, 0.0 };
+colorCorrection.set[3].ccMatrix[1] = { -0.7344, 1.5052, -0.4276, 0.0 };
+colorCorrection.set[3].ccMatrix[2] = { 0.0255, -0.3487, 1.3552, 0.0 };
+colorCorrection.set[3].ccMatrix[3] = { 0.0, 0.0, 0.0, 1.0 };
