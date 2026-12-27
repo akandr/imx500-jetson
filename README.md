@@ -88,6 +88,11 @@ copy of the tree the board boots, and points the default entry of
 `/boot/extlinux/extlinux.conf` at that copy. The previous `extlinux.conf`
 is kept as `extlinux.conf.before-imx500`.
 
+A [release](https://github.com/akandr/imx500-jetson/releases) carries the
+source, the compiled overlays and one module for each L4T line. A
+prebuilt module loads on the kernel named in `manifest.txt` only. On any
+other kernel `install.sh` builds the module on the board.
+
 To remove the driver:
 
 ```

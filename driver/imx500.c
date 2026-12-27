@@ -2670,3 +2670,4 @@ MODULE_SOFTDEP("pre: md5");
 MODULE_DESCRIPTION("Sony IMX500 sensor driver for NVIDIA Tegra");
 MODULE_AUTHOR("Artur Andrzejczak <andrzejczak.artur@gmail.com>");
 MODULE_LICENSE("GPL");
+MODULE_VERSION("1.0.0");

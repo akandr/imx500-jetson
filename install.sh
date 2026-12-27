@@ -173,7 +173,12 @@ DKMS_PKG=imx500-jetson/$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' driver/dkms.c
 DKMS_SRC=/usr/src/${DKMS_PKG/\//-}
 dkms_remove() {
 	command -v dkms >/dev/null || return 0
-	dkms remove "$DKMS_PKG" --all >/dev/null 2>&1 || true
+	# every registered version, an earlier install may carry another one
+	local v
+	for v in $(dkms status 2>/dev/null | sed -n 's|^imx500-jetson[,/] *\([^,: ]*\).*|\1|p' | sort -u); do
+		dkms remove "imx500-jetson/$v" --all >/dev/null 2>&1 || true
+		rm -rf "/usr/src/imx500-jetson-$v"
+	done
 	rm -rf "$DKMS_SRC"
 }
 

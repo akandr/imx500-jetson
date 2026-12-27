@@ -47,6 +47,13 @@ jobs:
         run: ./.github/scripts/build-l4t.sh ${{ matrix.line }}
       - name: Report the module
         run: modinfo .l4t-build/build-${{ matrix.line }}/imx500.ko | head -12
+      - uses: actions/upload-artifact@v4
+        with:
+          # A compile check. The modules of a release come from the
+          # release workflow.
+          name: imx500-${{ matrix.line }}-ci
+          path: .l4t-build/build-${{ matrix.line }}/imx500.ko
+          retention-days: 7
 
   overlays:
     name: device tree overlays

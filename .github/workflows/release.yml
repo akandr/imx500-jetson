@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 Artur Andrzejczak <andrzejczak.artur@gmail.com>
+#
+# A pushed tag v<version> builds the release files and opens a draft
+# release with them. The text of the release is the message of the tag.
+# A run by hand builds the files of the current version without a release.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  # a run by hand builds the files and keeps them as an artifact
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # NVIDIA ships the kernel host tools as aarch64 binaries.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # checkout replaces an annotated tag with a lightweight one
+      - if: github.ref_type == 'tag'
+        run: git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc kmod flex bison libssl-dev libelf-dev \
+            device-tree-compiler
+      - name: Build the release files
+        run: |
+          tag=$GITHUB_REF_NAME
+          [ "$GITHUB_REF_TYPE" = tag ] || tag=v$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' driver/dkms.conf)
+          ./.github/scripts/make-release.sh "$tag" release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: release/
+          retention-days: 7
+      - name: Open a draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+            --title "imx500-jetson $GITHUB_REF_NAME" --notes-file notes.md release/*

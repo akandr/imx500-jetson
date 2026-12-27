@@ -9,5 +9,6 @@ modules.order
 *.dtb
 build/
 .l4t-build/
+.release/
 __pycache__/
 detect-*.gif
