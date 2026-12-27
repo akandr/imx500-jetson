@@ -26,7 +26,8 @@ and skeletons are the output of the network in the sensor, drawn by
 [Argus](#argus) | [Neural network](#neural-network) |
 [Jetson Nano](#jetson-nano) | [Jetson Xavier NX](#jetson-xavier-nx) |
 [Test](#test) | [Notes](#notes) |
-[Limitations](#limitations) | [Origin and license](#origin-and-license)
+[Limitations](#limitations) | [Related](#related) |
+[Origin and license](#origin-and-license)
 
 ## Status
 
@@ -685,6 +686,11 @@ mode 0 runs on JetPack 7, and 6 ms in mode 1.
   `--tensors`.
 - `--dual` ran with one camera, in CAM1.
 - `imx500-package` ran on JetPack 7 only.
+
+## Related
+
+[ov5647-jetson](https://github.com/akandr/ov5647-jetson) is a driver for the
+OV5647 (Raspberry Pi Camera v1) on the same Jetson boards.
 
 ## Origin and license
 
