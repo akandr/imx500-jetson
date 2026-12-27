@@ -237,7 +237,7 @@ NVIDIA ships no ISP tuning for the IMX500. `isp/imx500.isp` holds white
 points and colour matrices for it, measured with a ColorChecker under
 four light sources. The installer puts it in place.
 
-On JetPack 4 and 6 the file becomes
+On JetPack 4, 5 and 6 the file becomes
 `/var/nvidia/nvcam/settings/camera_overrides.isp`, on top of the generic
 tuning of Argus. An override file that is already there is kept.
 
@@ -267,7 +267,19 @@ Mean CIE76 delta E of the 18 colour patches at equal lightness:
 |---|---|---|---|---|
 | Orin, JetPack 7 | 2 | 9.9 to 11.4 | 6.3 to 7.9 | 4.5 to 4.8 |
 | Orin, JetPack 6 | 3 | 9.3 to 13.5 | | 4.4 to 5.4 |
+| Xavier NX | 4 | 11.7 to 14.8 | | 6.2 to 7.7 |
 | Nano | 4 | 9.6 to 15.7 | | 3.9 to 6.2 |
+
+In a mode with tensor lines Argus meters the exposure over the whole
+frame, tensor lines included. In the 2016x1520 mode the colours shift. On
+the Xavier NX the delta E with `isp/imx500.isp` rose from 7.8 to 9.1
+under the cool light. With the metering limited to the image rows it was
+7.7:
+
+    gst-launch-1.0 nvarguscamerasrc aeregion="0 0 2016 1520 1" ! ...
+
+The 4032x3040 mode showed no shift. With the tensor node the image
+frame holds no tensor lines.
 
 ## Neural network
 
